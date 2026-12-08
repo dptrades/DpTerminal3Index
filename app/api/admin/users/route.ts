@@ -1,29 +1,21 @@
 import { NextResponse } from 'next/server';
-import { getSession, getUsersFromCSV } from "@/lib/auth";
-import { env } from "@/lib/env";
+import { getUsersFromCSV } from '@/lib/auth';
+import { verifyAdminAuth } from '@/lib/api-auth';
 
 /**
  * Admin API to list all registered users.
- * Requires the Trader Access Key to be passed in a custom header 'x-admin-key'
- * or for the requester to have an active session.
+ * Requires a valid Admin API Key or Trader Access Key via 'x-admin-key' or Bearer auth.
  */
 export async function GET(req: Request) {
+    const authError = verifyAdminAuth(req);
+    if (authError) return authError;
+
     try {
-        const adminKey = req.headers.get('x-admin-key');
-        const session = await getSession();
-
-        // Security check
-        if (adminKey !== env.TRADER_ACCESS_KEY && !session) {
-            return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-        }
-
-        // 1. Get all users from CSV
         const users = await getUsersFromCSV();
 
-        // 3. Return the list
         return NextResponse.json({
             count: users.length,
-            users: users
+            users,
         });
     } catch (error) {
         console.error('Admin API Error:', error);

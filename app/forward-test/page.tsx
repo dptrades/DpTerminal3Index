@@ -14,6 +14,7 @@ interface FTPosition {
     symbol: string; qty: number; entryPrice: number; entryDate: string;
     stopLoss: number; takeProfit: number; sector: string;
     entryScore: number; entryReasons: string[]; source: string;
+    atr: number; originalQty: number; scaleLevel: number; highWaterMark: number;
 }
 
 interface FTTrade {
@@ -96,38 +97,46 @@ function EquityCurveChart({ data }: { data: FTDailyLog[] }) {
     );
 }
 
-function PositionCard({ pos }: { pos: FTPosition }) {
-    const pnlEst = 0; // Can't know current price without API call
+interface PosSnapshot {
+    symbol: string; currentPrice: number; pnl: number; pnlPercent: number; nextTarget: string;
+}
+
+function PositionCard({ pos, snapshot, nowMs }: { pos: FTPosition; snapshot?: PosSnapshot; nowMs: number }) {
     const sourceBadge = pos.source === 'both' ? 'bg-purple-900/30 text-purple-400' :
         pos.source === 'top_picks' ? 'bg-cyan-900/30 text-cyan-400' : 'bg-amber-900/30 text-amber-400';
     const sourceLabel = pos.source === 'both' ? 'Both' : pos.source === 'top_picks' ? 'Top Pick' : 'Alpha';
 
     const entryDate = new Date(pos.entryDate);
-    const daysHeld = Math.round((Date.now() - entryDate.getTime()) / (1000 * 3600 * 24));
+    const daysHeld = Math.round((nowMs - entryDate.getTime()) / (1000 * 3600 * 24));
+    const hasPnl = snapshot && snapshot.currentPrice > 0;
 
     return (
-        <div className="bg-[#1a1a2e] border border-gray-800 rounded-lg p-4">
+        <div className={`bg-[#1a1a2e] border rounded-lg p-4 ${hasPnl && snapshot!.pnl >= 0 ? 'border-green-900/40' : hasPnl ? 'border-red-900/40' : 'border-gray-800'}`}>
             <div className="flex items-center justify-between mb-2">
                 <div className="flex items-center gap-2">
                     <span className="font-bold text-white text-lg">{pos.symbol}</span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-semibold ${sourceBadge}`}>{sourceLabel}</span>
                 </div>
-                <span className="text-cyan-400 font-mono text-sm">Score: {pos.entryScore}</span>
+                {hasPnl ? (
+                    <span className={`font-mono text-sm font-bold ${snapshot!.pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                        {snapshot!.pnl >= 0 ? '+' : ''}${snapshot!.pnl.toFixed(2)} ({snapshot!.pnlPercent >= 0 ? '+' : ''}{snapshot!.pnlPercent.toFixed(1)}%)
+                    </span>
+                ) : (
+                    <span className="text-cyan-400 font-mono text-sm">Score: {pos.entryScore}</span>
+                )}
             </div>
-            <div className="grid grid-cols-4 gap-3 text-xs mt-2">
+            <div className="grid grid-cols-5 gap-2 text-xs mt-2">
                 <div><span className="text-gray-500">Entry</span><div className="text-white font-mono">${pos.entryPrice.toFixed(2)}</div></div>
+                <div><span className="text-gray-500">Current</span><div className={`font-mono font-bold ${hasPnl && snapshot!.pnl >= 0 ? 'text-green-400' : hasPnl ? 'text-red-400' : 'text-gray-400'}`}>{hasPnl ? `$${snapshot!.currentPrice.toFixed(2)}` : '...'}</div></div>
                 <div><span className="text-gray-500">Stop</span><div className="text-red-400 font-mono">${pos.stopLoss.toFixed(2)}</div></div>
-                <div><span className="text-gray-500">Target</span><div className="text-green-400 font-mono">${pos.takeProfit.toFixed(2)}</div></div>
+                <div><span className="text-gray-500">Next</span><div className="text-amber-400 font-mono text-[10px]">{snapshot?.nextTarget || `$${pos.takeProfit.toFixed(2)}`}</div></div>
                 <div><span className="text-gray-500">Qty</span><div className="text-white font-mono">{pos.qty} shares</div></div>
             </div>
             <div className="flex items-center justify-between mt-3 text-xs text-gray-500">
                 <span>{pos.sector}</span>
                 <span>{daysHeld}d held (max 30)</span>
-                <span>Entry: {pos.entryDate}</span>
+                <span>Scale: {pos.scaleLevel || 0}</span>
             </div>
-            {pos.entryReasons.length > 0 && (
-                <div className="mt-2 text-[10px] text-gray-600">{pos.entryReasons.join(' | ')}</div>
-            )}
         </div>
     );
 }
@@ -143,12 +152,33 @@ export default function ForwardTestPage() {
     const [showSignals, setShowSignals] = useState(false);
     const [signalDate, setSignalDate] = useState('');
     const [tradeSort, setTradeSort] = useState<'date' | 'pnl'>('date');
+    const [posSnapshots, setPosSnapshots] = useState<Record<string, PosSnapshot>>({});
+    const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+    const fetchSnapshots = useCallback(async () => {
+        try {
+            const res = await fetch('/api/exit-monitor');
+            const data = await res.json();
+            if (data.positions) {
+                const map: Record<string, PosSnapshot> = {};
+                data.positions.forEach((p: any) => {
+                    if (p.system === 'forward_test') map[p.symbol] = p;
+                });
+                setPosSnapshots(map);
+            }
+        } catch { /* silent — snapshots are optional */ }
+    }, []);
 
     const fetchState = useCallback(async () => {
         try {
             const res = await fetch('/api/forward-test');
             const data = await res.json();
+            if (!res.ok || data.error) {
+                setError(data.error || `Failed to load forward test (${res.status})`);
+                return;
+            }
             setState(data);
+            setNowMs(Date.now());
             if (data.lastRunDate) setSignalDate(data.lastRunDate);
         } catch (err: any) {
             setError(err.message);
@@ -157,7 +187,7 @@ export default function ForwardTestPage() {
         }
     }, []);
 
-    useEffect(() => { fetchState(); }, [fetchState]);
+    useEffect(() => { fetchState(); fetchSnapshots(); }, [fetchState, fetchSnapshots]);
 
     const runTest = useCallback(async () => {
         setRunning(true); setError(null);
@@ -167,10 +197,10 @@ export default function ForwardTestPage() {
             });
             const data = await res.json();
             if (data.error) setError(data.error);
-            else { setState(data.state); if (data.state.lastRunDate) setSignalDate(data.state.lastRunDate); }
+            else { setState(data.state); if (data.state.lastRunDate) setSignalDate(data.state.lastRunDate); fetchSnapshots(); }
         } catch (err: any) { setError(err.message); }
         finally { setRunning(false); }
-    }, []);
+    }, [fetchSnapshots]);
 
     const resetTest = useCallback(async () => {
         if (!confirm('Reset forward test? All positions, trades, and history will be erased.')) return;
@@ -234,7 +264,7 @@ export default function ForwardTestPage() {
                         </div>
                     </div>
                     <div className="flex items-center gap-2">
-                        <button onClick={fetchState} className="p-2 text-gray-500 hover:text-white transition" title="Refresh"><RefreshCw size={16} /></button>
+                        <button onClick={() => { fetchState(); fetchSnapshots(); }} className="p-2 text-gray-500 hover:text-white transition" title="Refresh"><RefreshCw size={16} /></button>
                         <button onClick={resetTest} className="p-2 text-gray-500 hover:text-red-400 transition" title="Reset"><Trash2 size={16} /></button>
                         <button onClick={runTest} disabled={running}
                             className="flex items-center gap-2 px-5 py-2.5 bg-amber-600 hover:bg-amber-500 disabled:bg-gray-700 disabled:text-gray-500 rounded-lg font-medium transition text-sm">
@@ -295,6 +325,28 @@ export default function ForwardTestPage() {
                             positive={profitFactor > 1.3 ? true : profitFactor < 1 ? false : null} />
                     </div>
 
+                    {/* Unrealized P&L from live snapshots */}
+                    {Object.keys(posSnapshots).length > 0 && (
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                            {(() => {
+                                const unrealizedPnl = Object.values(posSnapshots).reduce((s, p) => s + p.pnl, 0);
+                                const unrealizedPct = s.account.initialBalance > 0 ? (unrealizedPnl / s.account.initialBalance) * 100 : 0;
+                                const posWinning = Object.values(posSnapshots).filter(p => p.pnl >= 0).length;
+                                const posLosing = Object.values(posSnapshots).filter(p => p.pnl < 0).length;
+                                return (<>
+                                    <MetricCard label="Unrealized P&L" value={`${unrealizedPnl >= 0 ? '+' : ''}$${unrealizedPnl.toFixed(2)}`}
+                                        sub={`${unrealizedPct >= 0 ? '+' : ''}${unrealizedPct.toFixed(2)}% of capital`} positive={unrealizedPnl >= 0} />
+                                    <MetricCard label="Open Positions" value={`${posWinning}W / ${posLosing}L`}
+                                        sub={`${Object.keys(posSnapshots).length} total`} positive={posWinning > posLosing} />
+                                    <MetricCard label="Best Open" value={(() => { const best = [...Object.values(posSnapshots)].sort((a,b) => b.pnlPercent - a.pnlPercent)[0]; return best ? `${best.symbol} ${best.pnlPercent >= 0 ? '+' : ''}${best.pnlPercent.toFixed(1)}%` : '—'; })()}
+                                        positive={true} />
+                                    <MetricCard label="Worst Open" value={(() => { const worst = [...Object.values(posSnapshots)].sort((a,b) => a.pnlPercent - b.pnlPercent)[0]; return worst ? `${worst.symbol} ${worst.pnlPercent >= 0 ? '+' : ''}${worst.pnlPercent.toFixed(1)}%` : '—'; })()}
+                                        positive={false} />
+                                </>);
+                            })()}
+                        </div>
+                    )}
+
                     {s.trades.length > 0 && (
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                             <MetricCard label="Gross Profit" value={`$${grossProfit.toFixed(2)}`} positive={true} />
@@ -316,7 +368,7 @@ export default function ForwardTestPage() {
                         <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
                             <h3 className="text-sm font-medium text-gray-400 mb-3">Open Positions ({s.positions.length})</h3>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                                {s.positions.map(pos => <PositionCard key={pos.symbol} pos={pos} />)}
+                                {s.positions.map(pos => <PositionCard key={pos.symbol} pos={pos} snapshot={posSnapshots[pos.symbol]} nowMs={nowMs} />)}
                             </div>
                         </div>
                     )}
@@ -325,6 +377,7 @@ export default function ForwardTestPage() {
                     {s.trades.length > 0 && (
                         <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
                             <h3 className="text-sm font-medium text-gray-400 mb-3">Recent Trades</h3>
+                            <div className="overflow-x-auto">
                             <table className="w-full text-xs">
                                 <thead>
                                     <tr className="text-gray-500 border-b border-gray-800">
@@ -349,6 +402,7 @@ export default function ForwardTestPage() {
                                     ))}
                                 </tbody>
                             </table>
+                            </div>
                         </div>
                     )}
                 </>)}
@@ -361,7 +415,7 @@ export default function ForwardTestPage() {
                             <div className="bg-[#111128] border border-gray-800 rounded-lg p-12 text-center text-gray-600">No open positions. Run the test to scan for entries.</div>
                         ) : (
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                {s.positions.map(pos => <PositionCard key={pos.symbol} pos={pos} />)}
+                                {s.positions.map(pos => <PositionCard key={pos.symbol} pos={pos} snapshot={posSnapshots[pos.symbol]} nowMs={nowMs} />)}
                             </div>
                         )}
                     </div>
@@ -393,7 +447,7 @@ export default function ForwardTestPage() {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {todaySignals.sort((a, b) => b.techScore - a.techScore).map((sig, i) => {
+                                        {[...todaySignals].sort((a, b) => b.techScore - a.techScore).map((sig, i) => {
                                             const actionColor = sig.action === 'entered' ? 'bg-green-900/40 text-green-400' :
                                                 sig.action.includes('blacklist') ? 'bg-red-900/40 text-red-400' :
                                                 sig.action.includes('bearish') ? 'bg-gray-800 text-gray-500' :
@@ -470,6 +524,7 @@ export default function ForwardTestPage() {
                             {/* Per-symbol summary */}
                             <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
                                 <h3 className="text-sm font-medium text-gray-400 mb-3">Per-Symbol Performance</h3>
+                                <div className="overflow-x-auto">
                                 <table className="w-full text-xs">
                                     <thead><tr className="text-gray-500 border-b border-gray-800">
                                         <th className="text-left py-2 px-3">Symbol</th><th className="text-right py-2 px-3">Trades</th>
@@ -488,6 +543,7 @@ export default function ForwardTestPage() {
                                         ))}
                                     </tbody>
                                 </table>
+                                </div>
                             </div>
                         </>)}
                     </div>
@@ -503,6 +559,7 @@ export default function ForwardTestPage() {
                         {Object.keys(s.blacklist).length === 0 ? (
                             <div className="bg-[#111128] border border-gray-800 rounded-lg p-12 text-center text-gray-600">No symbols tracked yet. Blacklist populates after trades are completed.</div>
                         ) : (
+                            <div className="overflow-x-auto">
                             <table className="w-full text-xs">
                                 <thead><tr className="text-gray-500 border-b border-gray-800">
                                     <th className="text-left py-2 px-3">Symbol</th><th className="text-right py-2 px-3">Trades Tracked</th>
@@ -533,6 +590,7 @@ export default function ForwardTestPage() {
                                     })}
                                 </tbody>
                             </table>
+                            </div>
                         )}
                     </div>
                 )}

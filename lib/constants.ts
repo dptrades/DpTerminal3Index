@@ -31,8 +31,8 @@ export const SECTOR_MAP: Record<string, string> = {
 
     // Energy
     XOM: 'Energy', CVX: 'Energy', OXY: 'Energy', COP: 'Energy', SLB: 'Energy',
-    'CL=F': 'Energy', 'NG=F': 'Energy', EOG: 'Energy', MPC: 'Energy', PSX: 'Energy', VLO: 'Energy', HES: 'Energy',
-    PXD: 'Energy', KMI: 'Energy', WMB: 'Energy', HAL: 'Energy', BKR: 'Energy',
+    'CL=F': 'Energy', 'NG=F': 'Energy', EOG: 'Energy', MPC: 'Energy', PSX: 'Energy', VLO: 'Energy',
+    KMI: 'Energy', WMB: 'Energy', HAL: 'Energy', BKR: 'Energy',
 
     // Industrials (Including Defense/Aero)
     CAT: 'Industrials', BA: 'Industrials', GE: 'Industrials', UNP: 'Industrials',

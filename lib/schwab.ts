@@ -13,6 +13,7 @@ export class SchwabClient {
     private accessToken: string | null = null;
     private tokenExpiry: number = 0;
     private throttledUntil: number = 0;
+    private refreshPromise: Promise<string> | null = null;
 
     // 10-minute option chain cache
     private chainCache: Map<string, { data: PublicOptionChain; timestamp: number }> = new Map();
@@ -40,42 +41,55 @@ export class SchwabClient {
 
         if (!this.isConfigured()) return '';
 
-        try {
-            const start = Date.now();
-            const authHeader = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString('base64');
-            const response = await axios.post(AUTH_URL,
-                new URLSearchParams({
-                    grant_type: 'refresh_token',
-                    refresh_token: this.refreshToken!,
-                    client_id: this.clientId,
-                    client_secret: this.clientSecret
-                }),
-                {
-                    headers: {
-                        'Authorization': `Basic ${authHeader}`,
-                        'Content-Type': 'application/x-www-form-urlencoded',
-                        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-                    }
-                }
-            );
-
-            if (response.data.access_token) {
-                this.accessToken = response.data.access_token;
-                // Tokens typically last 30 mins
-                this.tokenExpiry = Date.now() + (response.data.expires_in - 60) * 1000;
-                console.log(`[SchwabAPI] Token refreshed in ${Date.now() - start}ms`);
-                return this.accessToken!;
-            }
-        } catch (error: any) {
-            if (error.response?.status === 429) {
-                this.throttledUntil = Date.now() + (30 * 1000);
-            }
-            console.error('[SchwabAPI] Failed to refresh token:', error.response?.data || error.message);
-            if (error.response?.data && typeof error.response.data === 'object') {
-                console.error('[SchwabAPI] Error Details:', JSON.stringify(error.response.data, null, 2));
-            }
+        if (this.refreshPromise) {
+            return this.refreshPromise;
         }
-        return '';
+
+        this.refreshPromise = (async () => {
+            try {
+                const start = Date.now();
+                const authHeader = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString('base64');
+                const response = await axios.post(
+                    AUTH_URL,
+                    new URLSearchParams({
+                        grant_type: 'refresh_token',
+                        refresh_token: this.refreshToken!,
+                    }),
+                    {
+                        timeout: 8000,
+                        headers: {
+                            'Authorization': `Basic ${authHeader}`,
+                            'Content-Type': 'application/x-www-form-urlencoded',
+                            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+                        }
+                    }
+                );
+
+                if (response.data.access_token) {
+                    this.accessToken = response.data.access_token;
+                    if (response.data.refresh_token) {
+                        this.refreshToken = response.data.refresh_token;
+                    }
+                    // Tokens typically last 30 mins
+                    this.tokenExpiry = Date.now() + (response.data.expires_in - 60) * 1000;
+                    console.log(`[SchwabAPI] Token refreshed in ${Date.now() - start}ms`);
+                    return this.accessToken!;
+                }
+            } catch (error: any) {
+                if (error.response?.status === 429) {
+                    this.throttledUntil = Date.now() + (30 * 1000);
+                }
+                console.error('[SchwabAPI] Failed to refresh token:', error.response?.data || error.message);
+                if (error.response?.data && typeof error.response.data === 'object') {
+                    console.error('[SchwabAPI] Error Details:', JSON.stringify(error.response.data, null, 2));
+                }
+            } finally {
+                this.refreshPromise = null;
+            }
+            return '';
+        })();
+
+        return this.refreshPromise;
     }
 
     async getPriceHistory(symbol: string, periodType: string, period: number, frequencyType: string, frequency: number): Promise<OHLCVData[]> {
@@ -86,6 +100,7 @@ export class SchwabClient {
         try {
             const start = Date.now();
             const response = await axios.get(`${BASE_URL}/pricehistory`, {
+                timeout: 8000,
                 headers: { 
                     'Authorization': `Bearer ${token}`,
                     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
@@ -166,6 +181,7 @@ export class SchwabClient {
             }
 
             const response = await axios.get(`${BASE_URL}/chains`, {
+                timeout: 8000,
                 headers: { 
                     'Authorization': `Bearer ${token}`,
                     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
@@ -271,6 +287,14 @@ export class SchwabClient {
         };
     }
 
+    private cleanGreek(val: unknown): number {
+        return typeof val === 'number' && Number.isFinite(val) && val > -900 && val < 900 ? val : 0;
+    }
+
+    private cleanIV(val: unknown): number {
+        return typeof val === 'number' && Number.isFinite(val) && val > 0 && val < 900 ? val / 100 : 0;
+    }
+
     /**
      * Normalize a single Schwab option contract to PublicOptionData format
      */
@@ -286,12 +310,12 @@ export class SchwabClient {
             volume: opt.totalVolume || opt.volume || 0,
             openInterest: opt.openInterest || 0,
             greeks: {
-                delta: opt.delta || 0,
-                gamma: opt.gamma || 0,
-                theta: opt.theta || 0,
-                vega: opt.vega || 0,
-                rho: opt.rho || 0,
-                impliedVolatility: (opt.volatility || opt.impliedVolatility || 0) / 100
+                delta: this.cleanGreek(opt.delta),
+                gamma: this.cleanGreek(opt.gamma),
+                theta: this.cleanGreek(opt.theta),
+                vega: this.cleanGreek(opt.vega),
+                rho: this.cleanGreek(opt.rho),
+                impliedVolatility: this.cleanIV(opt.volatility ?? opt.impliedVolatility)
             }
         };
     }
@@ -312,8 +336,9 @@ export class SchwabClient {
 
         try {
             const start = Date.now();
-            const response = await axios.get(`${BASE_URL}/${symbol}/quotes`, {
-                headers: { 
+            const response = await axios.get(`${BASE_URL}/${encodeURIComponent(symbol)}/quotes`, {
+                timeout: 8000,
+                headers: {
                     'Authorization': `Bearer ${token}`,
                     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
                 }
@@ -323,12 +348,12 @@ export class SchwabClient {
                 const q = quote.quote;
                 console.log(`[SchwabAPI] Greeks for ${symbol} in ${Date.now() - start}ms`);
                 const result = {
-                    delta: q?.delta || 0,
-                    gamma: q?.gamma || 0,
-                    theta: q?.theta || 0,
-                    vega: q?.vega || 0,
-                    rho: q?.rho || 0,
-                    impliedVolatility: (q?.volatility || 0) / 100,
+                    delta: this.cleanGreek(q?.delta),
+                    gamma: this.cleanGreek(q?.gamma),
+                    theta: this.cleanGreek(q?.theta),
+                    vega: this.cleanGreek(q?.vega),
+                    rho: this.cleanGreek(q?.rho),
+                    impliedVolatility: this.cleanIV(q?.volatility),
                     lastPrice: quote.lastPrice || q?.lastPrice || 0
                 };
                 this.greeksCache.set(symbol, { data: result, timestamp: Date.now() });

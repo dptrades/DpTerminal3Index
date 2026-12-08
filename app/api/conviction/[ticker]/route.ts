@@ -13,7 +13,8 @@ export const dynamic = 'force-dynamic';
 export async function GET(request: Request, context: { params: Promise<{ ticker: string }> }) {
     try {
         const { ticker } = await context.params;
-        const skipCache = false; // Disable manual refresh bypass
+        const { searchParams } = new URL(request.url);
+        const skipCache = searchParams.get('refresh') === 'true';
 
         if (!ticker) {
             return NextResponse.json({ error: "Ticker is required" }, { status: 400 });
@@ -73,7 +74,10 @@ export async function GET(request: Request, context: { params: Promise<{ ticker:
             headers: {
                 'Cache-Control': 'no-store, max-age=0, must-revalidate',
                 'Pragma': 'no-cache',
-                'Expires': '0'
+                'Expires': '0',
+                'X-Data-Updated-At': new Date(analysis.lastUpdated || Date.now()).toISOString(),
+                'X-Data-Freshness': analysis.marketSession === 'OFF' ? 'POST_CLOSE' : 'LIVE',
+                'X-Data-Source': analysis.dataSource || 'Public.com + Alpaca',
             }
         });
 

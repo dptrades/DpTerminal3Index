@@ -1,5 +1,5 @@
 import type { BacktestConfig, BacktestResult, BacktestBar } from './types';
-import { loadHistoricalBars, sliceBarsUpTo, getBarOnDate, getTradingDates, clearBarCache } from './data-loader';
+import { loadHistoricalBars, loadVixBars, sliceBarsUpTo, getBarOnDate, getTradingDates, clearBarCache } from './data-loader';
 import { scoreTechnical, type TechnicalScore } from './scorer';
 import { PortfolioSimulator } from './portfolio-sim';
 import { generateMetrics } from './report';
@@ -74,7 +74,12 @@ export async function runBacktest(config: Partial<BacktestConfig> = {}): Promise
         status: 'running',
         progress: 0,
     };
-    global._backtestResults!.set(id, result);
+    const resultsMap = global._backtestResults!;
+    if (resultsMap.size >= 20) {
+        const oldestKey = resultsMap.keys().next().value;
+        if (oldestKey) resultsMap.delete(oldestKey);
+    }
+    resultsMap.set(id, result);
 
     try {
         console.log(`[Backtest ${id}] Starting: ${cfg.startDate} -> ${cfg.endDate}, ${cfg.symbols.length} symbols`);
@@ -100,16 +105,12 @@ export async function runBacktest(config: Partial<BacktestConfig> = {}): Promise
             throw new Error(`No benchmark data for ${cfg.benchmark}`);
         }
 
-        // Phase 2: Load VIX historical data
+        // Phase 2: Load VIX historical data (spot ^VIX via Yahoo, fallback to realized vol)
         let vixBars: BacktestBar[] = [];
         if (cfg.enableVixRegime) {
-            // VIX is not available via Alpaca stock bars, so use ^VIX proxy via VIXY ETF
-            // For backtest purposes we use the benchmark's volatility as proxy
-            // Actually, let's try loading VIXY (VIX short-term futures ETF) as a proxy
-            vixBars = await loadHistoricalBars('VIXY').catch(() => []);
+            vixBars = await loadVixBars(cfg.startDate, cfg.endDate).catch(() => []);
             if (vixBars.length === 0) {
-                // Fallback: synthesize VIX from SPY realized vol
-                console.log(`[Backtest ${id}] VIXY not available, synthesizing VIX from SPY realized vol`);
+                console.log(`[Backtest ${id}] ^VIX not available, synthesizing VIX from benchmark realized vol`);
                 vixBars = synthesizeVixFromBenchmark(benchmarkBars);
             }
             console.log(`[Backtest ${id}] VIX data loaded: ${vixBars.length} bars`);
@@ -178,8 +179,8 @@ export async function runBacktest(config: Partial<BacktestConfig> = {}): Promise
                 : false;
             if (inCashMode) cashModeDays++;
 
-            // Fix 4: Scan frequency — daily or Monday-only
-            const dayOfWeek = new Date(date).getDay();
+            // Fix 4: Scan frequency — daily or Monday-only (UTC midday avoids timezone day-shift)
+            const dayOfWeek = new Date(`${date}T12:00:00Z`).getUTCDay();
             const isRebalanceDay = cfg.scanDaily ? true : (dayOfWeek === 1 || dayIdx === 0);
 
             if (isRebalanceDay && !inCashMode && sim.positionCount < cfg.maxPositions) {
@@ -190,7 +191,8 @@ export async function runBacktest(config: Partial<BacktestConfig> = {}): Promise
                 }
 
                 // Phase 2: Adjust conviction threshold based on VIX regime
-                const effectiveThreshold = cfg.convictionThreshold + (vixState?.convictionBoost || 0);
+                // Low Vol (+5 boost) lowers entry bar to 55; High Vol (-5) / Crisis (-15) raise entry bar to 65 / 75.
+                const effectiveThreshold = cfg.convictionThreshold - (vixState?.convictionBoost || 0);
 
                 const scored: {
                     symbol: string;
@@ -248,8 +250,8 @@ export async function runBacktest(config: Partial<BacktestConfig> = {}): Promise
                         }
                     }
 
-                    // Apply drift bonus to score
-                    const adjustedScore = techScore.score + driftBonus;
+                    // Apply drift bonus to score (clamped to 100)
+                    const adjustedScore = Math.min(100, techScore.score + driftBonus);
 
                     // Check against effective threshold AND earnings confidence floor
                     const minScore = Math.max(effectiveThreshold, earningsConfidenceFloor);

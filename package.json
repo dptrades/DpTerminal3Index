@@ -7,27 +7,18 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "schedule": "node scripts/schedule-updates.js"
+    "test": "vitest run",
+    "audit:data": "node scripts/audit-data.mjs"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
-    "@radix-ui/react-visually-hidden": "^1.2.4",
-    "@types/jsonwebtoken": "^9.0.10",
     "@vercel/blob": "^2.5.0",
-    "@vercel/kv": "^3.0.0",
     "axios": "^1.13.4",
-    "clsx": "^2.1.1",
-    "dotenv": "^17.3.1",
     "jose": "^6.1.3",
-    "jsonwebtoken": "^9.0.3",
     "lucide-react": "^0.563.0",
     "next": "16.1.6",
-    "node-fetch": "^3.3.2",
     "react": "19.2.3",
     "react-dom": "19.2.3",
-    "recharts": "^3.7.0",
-    "resend": "^6.9.2",
-    "tailwind-merge": "^3.4.0",
     "technicalindicators": "^3.1.0",
     "yahoo-finance2": "^3.13.0"
   },
@@ -36,10 +27,12 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "dotenv": "^18.0.10",
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
     "tailwindcss": "^4",
     "ts-node": "^10.9.2",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^3.2.7"
   }
 }

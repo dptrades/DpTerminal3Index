@@ -44,7 +44,14 @@ export interface OptionRecommendation {
     optionTakeProfitPrice?: number;
     positionSizingWarning?: string;
     thetaRisk?: 'HIGH' | 'MODERATE' | 'NONE';
+    earningsModifier?: {
+        zone: 'GREEN' | 'YELLOW' | 'RED' | 'POST_EARNINGS';
+        positionSizeMultiplier: number;
+        confidenceFloor: number;
+        driftBonus: number;
+    };
 }
+
 
 export interface OptionsChain {
     symbol: string;

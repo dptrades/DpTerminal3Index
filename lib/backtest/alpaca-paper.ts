@@ -1,10 +1,11 @@
 import { getAccount, getPositions, getOrders, submitMarketBuy, submitMarketSell, getLatestPrice, isMarketOpen, type AlpacaAccount, type AlpacaPosition, type AlpacaOrder } from '../alpaca-trading';
 import { scanConviction, scanAlphaHunter } from '../conviction';
-import { calculateIndicators, calculateConfluenceScore } from '../indicators';
+import { scoreTechnical as scoreTechnicalBars } from './scorer';
+import type { BacktestBar } from './types';
 import { fetchAlpacaBars } from '../alpaca';
 import { fetchLivePrice } from '../market-data';
 import { saveToBlob, getFromBlob } from '../blob-storage';
-import type { OHLCVData } from '../../types/financial';
+import { localDateString } from '../localdate';
 import type { ConvictionStock } from '../../types/stock';
 import { SECTOR_MAP } from '../constants';
 
@@ -109,7 +110,7 @@ export interface AlpacaPaperState {
 
 function createInitialState(): AlpacaPaperState {
     return {
-        config: CONFIG, startDate: new Date().toISOString().slice(0, 10),
+        config: CONFIG, startDate: localDateString(),
         account: { equity: 0, cash: 0, initialBalance: 0 },
         positions: [], trades: [], signals: [], dailyLog: [],
         blacklist: {}, lastRunDate: '', totalRuns: 0,
@@ -164,18 +165,27 @@ async function scoreTechnical(symbol: string, spy20dReturn: number): Promise<{ s
     try {
         const bars = await fetchAlpacaBars(symbol, '1Day', 260);
         if (!bars || bars.length < 60) return null;
-        const ohlcv: OHLCVData[] = bars.map(b => ({ time: new Date(b.t).getTime(), open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v }));
-        const indicators = calculateIndicators(ohlcv);
-        const latest = indicators[indicators.length - 1];
-        if (!latest || latest.rsi14 === undefined) return null;
-        const conf = calculateConfluenceScore(latest);
-        let score = conf.strength;
-        const rsi = latest.rsi14 || 50;
-        const reasons: string[] = conf.trend === 'BULLISH' ? conf.bullSignals.slice(0, 3) : conf.bearSignals.slice(0, 3);
-        if (rsi > 80) score = Math.max(0, score - 10);
-        if (bars.length >= 252) { const h = Math.max(...bars.slice(-252).map(b => b.h)); if (h > 0 && latest.close >= h * 0.95) score = Math.min(100, score + 10); }
-        if (bars.length >= 21 && spy20dReturn !== 0) { const rel = (bars[bars.length - 1].c / bars[bars.length - 21].c) - 1 - spy20dReturn; if (rel > 0.05) score = Math.min(100, score + 10); else if (rel < -0.05) score = Math.max(0, score - 5); }
-        return { score: Math.round(score), trend: conf.trend, atr: latest.atr14 || (latest.close * 0.02), reasons, price: latest.close };
+        const backtestBars: BacktestBar[] = bars.map(b => {
+            const d = new Date(b.t);
+            return {
+                time: d.getTime(),
+                date: d.toISOString().slice(0, 10),
+                open: b.o,
+                high: b.h,
+                low: b.l,
+                close: b.c,
+                volume: b.v,
+            };
+        });
+        const scored = scoreTechnicalBars(backtestBars, spy20dReturn);
+        if (!scored) return null;
+        return {
+            score: scored.score,
+            trend: scored.trend,
+            atr: scored.atr,
+            reasons: scored.reasons,
+            price: backtestBars[backtestBars.length - 1].close,
+        };
     } catch { return null; }
 }
 
@@ -183,10 +193,15 @@ async function scoreTechnical(symbol: string, spy20dReturn: number): Promise<{ s
 
 export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summary: string }> {
     const state = await loadAlpacaState();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localDateString();
 
     if (state.lastRunDate === today) {
         return { state, summary: `Already ran today (${today}).` };
+    }
+
+    const marketOpen = await isMarketOpen();
+    if (!marketOpen) {
+        return { state, summary: `Market is closed (${today}) — skipping Alpaca paper execution.` };
     }
 
     // Sync with Alpaca account
@@ -196,22 +211,23 @@ export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summa
     const rawEquity = parseFloat(acct.equity);
     const rawCash = parseFloat(acct.cash);
 
-    // Cap usable capital to maxCapital + any unrealized gains from our positions
-    const positionsValue = state.positions.reduce((sum, p) => sum + p.qty * p.entryPrice, 0);
-    const alpacaEquity = Math.min(rawEquity, CONFIG.maxCapital + positionsValue);
-    const alpacaCash = Math.min(rawCash, CONFIG.maxCapital - positionsValue);
+    const costBasis = state.positions.reduce((sum, p) => sum + p.qty * p.entryPrice, 0);
+    const realizedPnl = state.trades.reduce((sum, t) => sum + t.pnl, 0);
+    const capitalCeiling = Math.max(0, CONFIG.maxCapital + realizedPnl);
+    let remainingCash = Math.max(0, Math.min(rawCash, capitalCeiling - costBasis));
+    const effectiveEquity = Math.min(rawEquity, capitalCeiling);
 
     if (state.totalRuns === 0) {
         state.account.initialBalance = CONFIG.maxCapital;
         state.startDate = today;
     }
-    state.account.equity = Math.min(alpacaEquity, CONFIG.maxCapital + positionsValue);
-    state.account.cash = Math.max(0, alpacaCash);
+    state.account.equity = effectiveEquity;
+    state.account.cash = remainingCash;
 
     const logs: string[] = [];
     let entries = 0, exits = 0;
 
-    logs.push(`Alpaca Account: $${alpacaEquity.toFixed(2)} equity, $${alpacaCash.toFixed(2)} cash`);
+    logs.push(`Alpaca Account: $${effectiveEquity.toFixed(2)} equity, $${remainingCash.toFixed(2)} cash`);
 
     // ── Check cash mode ──
     const cashMode = await checkCashMode();
@@ -219,7 +235,13 @@ export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summa
 
     // ── Process exits on tracked positions ──
     const alpacaPositions = await getPositions();
-    const alpacaSymbols = new Set(alpacaPositions.map(p => p.symbol));
+    const alpacaQtyMap = new Map<string, number>();
+    for (const p of alpacaPositions) {
+        const qtyNum = Math.floor(parseFloat(p.qty));
+        if (Number.isFinite(qtyNum) && qtyNum > 0) {
+            alpacaQtyMap.set(p.symbol, qtyNum);
+        }
+    }
 
     for (const pos of [...state.positions]) {
         const price = await getLatestPrice(pos.symbol);
@@ -239,17 +261,27 @@ export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summa
         }
         // Scale 1
         else if (pos.scaleLevel === 0 && price >= pos.entryPrice + atr) {
-            sellQty = Math.max(1, Math.floor(pos.originalQty * CONFIG.scaleOut1Pct));
-            if (sellQty < pos.qty) {
+            const candidateQty = Math.max(1, Math.floor(pos.originalQty * CONFIG.scaleOut1Pct));
+            if (candidateQty < pos.qty) {
+                sellQty = candidateQty;
                 exitReason = 'scale_1'; isPartial = true; exitPrice = pos.entryPrice + atr;
-            } else { exitReason = 'scale_1'; }
+            } else {
+                pos.stopLoss = Math.max(pos.stopLoss, pos.entryPrice);
+                pos.scaleLevel = 1;
+                logs.push(`SCALE ${pos.symbol}: scale_1 stop -> breakeven (small position, holding full qty)`);
+            }
         }
         // Scale 2
         else if (pos.scaleLevel === 1 && price >= pos.entryPrice + (atr * 2)) {
-            sellQty = Math.max(1, Math.floor(pos.originalQty * CONFIG.scaleOut2Pct));
-            if (sellQty < pos.qty) {
+            const candidateQty = Math.max(1, Math.floor(pos.originalQty * CONFIG.scaleOut2Pct));
+            if (candidateQty < pos.qty) {
+                sellQty = candidateQty;
                 exitReason = 'scale_2'; isPartial = true; exitPrice = pos.entryPrice + (atr * 2);
-            } else { exitReason = 'scale_2'; }
+            } else {
+                pos.stopLoss = Math.max(pos.stopLoss, pos.entryPrice + atr);
+                pos.scaleLevel = 2;
+                logs.push(`SCALE ${pos.symbol}: scale_2 stop -> $${(pos.entryPrice + atr).toFixed(2)} + trailing active (small position)`);
+            }
         }
         // Trailing stop update
         else if (pos.scaleLevel >= 2) {
@@ -263,12 +295,28 @@ export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summa
         }
 
         if (exitReason) {
-            // Execute sell on Alpaca
-            const order = await submitMarketSell(pos.symbol, sellQty);
-            const fillPrice = order ? parseFloat(order.filled_avg_price || '0') || exitPrice : exitPrice;
+            const brokerQty = alpacaQtyMap.get(pos.symbol) || 0;
+            if (brokerQty <= 0) {
+                console.warn(`[AlpacaPaper] Skipping sell for ${pos.symbol}: no open Alpaca position`);
+                logs.push(`SKIP ${pos.symbol}: no open Alpaca position found`);
+                continue;
+            }
+            sellQty = Math.min(sellQty, brokerQty);
+            if (sellQty <= 0) continue;
+            if (sellQty >= pos.qty) isPartial = false;
+
+            const clientOrderId = `ap-sell-${pos.symbol}-${exitReason}-${today}-s${pos.scaleLevel}`.slice(0, 48);
+            const order = await submitMarketSell(pos.symbol, sellQty, clientOrderId);
+            if (!order) {
+                logs.push(`SELL FAILED ${pos.symbol}: Alpaca rejected sell of ${sellQty}`);
+                continue;
+            }
+
+            const fillPrice = parseFloat(order.filled_avg_price || '0') || exitPrice;
+            alpacaQtyMap.set(pos.symbol, brokerQty - sellQty);
 
             const pnl = (fillPrice - pos.entryPrice) * sellQty;
-            const pnlPct = ((fillPrice - pos.entryPrice) / pos.entryPrice) * 100;
+            const pnlPct = pos.entryPrice > 0 ? ((fillPrice - pos.entryPrice) / pos.entryPrice) * 100 : 0;
             const holdDays = Math.round((new Date(today).getTime() - new Date(pos.entryDate).getTime()) / (1000 * 3600 * 24));
 
             state.trades.push({
@@ -279,9 +327,14 @@ export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summa
                 alpacaFillPrice: fillPrice, slippage: Math.abs(fillPrice - exitPrice),
             });
 
+            state.account.cash += sellQty * fillPrice;
+            remainingCash += sellQty * fillPrice;
+
             if (isPartial) {
                 pos.qty -= sellQty;
-                pos.stopLoss = exitReason === 'scale_1' ? pos.entryPrice : pos.entryPrice + atr;
+                pos.stopLoss = exitReason === 'scale_1'
+                    ? Math.max(pos.stopLoss, pos.entryPrice)
+                    : Math.max(pos.stopLoss, pos.entryPrice + atr);
                 pos.scaleLevel += 1;
                 logs.push(`SCALE ${pos.symbol}: ${exitReason} — sold ${sellQty} @ $${fillPrice.toFixed(2)} | PnL: $${pnl.toFixed(2)} | ${pos.qty} remain`);
             } else {
@@ -343,22 +396,25 @@ export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summa
         for (const c of scored) {
             if (state.positions.length >= CONFIG.maxPositions) break;
 
+            const sectorCount = state.positions.filter(p => p.sector === c.sector).length;
+            if (sectorCount >= CONFIG.maxPerSector) continue;
+
             const stopLoss = c.price - (c.atr * CONFIG.stopAtrMultiple);
             const riskPerShare = c.price - stopLoss;
             if (riskPerShare <= 0) continue;
 
-            const cappedEquity = Math.min(alpacaEquity, CONFIG.maxCapital);
-            const riskBudget = cappedEquity * (CONFIG.riskPercent / 100);
+            const riskBudget = effectiveEquity * (CONFIG.riskPercent / 100);
             let qty = Math.floor(riskBudget / riskPerShare);
-            const availableCash = Math.max(0, Math.min(alpacaCash, CONFIG.maxCapital - positionsValue));
-            if (qty * c.price > availableCash) qty = Math.floor(availableCash / c.price);
+            if (qty * c.price > remainingCash) qty = Math.floor(remainingCash / c.price);
             if (qty <= 0) continue;
 
-            // Execute buy on Alpaca
-            const order = await submitMarketBuy(c.symbol, qty);
+            // Execute buy on Alpaca with idempotent client_order_id
+            const clientOrderId = `ap-buy-${c.symbol}-${today}`.slice(0, 48);
+            const order = await submitMarketBuy(c.symbol, qty, clientOrderId);
             if (!order) { logs.push(`FAILED ${c.symbol}: Alpaca order rejected`); continue; }
 
             const fillPrice = parseFloat(order.filled_avg_price || '0') || c.price;
+            remainingCash = Math.max(0, remainingCash - qty * fillPrice);
 
             state.positions.push({
                 symbol: c.symbol, qty, entryPrice: fillPrice, entryDate: today,
@@ -386,7 +442,6 @@ export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summa
             ourPositionsValue += pos.qty * pos.entryPrice;
         }
     }
-    const cappedCash = CONFIG.maxCapital - state.positions.reduce((sum, p) => sum + p.qty * p.entryPrice, 0);
     const trades_pnl = state.trades.reduce((sum, t) => sum + t.pnl, 0);
     state.account.equity = CONFIG.maxCapital + trades_pnl + (ourPositionsValue - state.positions.reduce((sum, p) => sum + p.qty * p.entryPrice, 0));
     state.account.cash = Math.max(0, state.account.equity - ourPositionsValue);
@@ -417,11 +472,12 @@ export async function runAlpacaPaper(): Promise<{ state: AlpacaPaperState; summa
 export async function resetAlpacaPaper(): Promise<AlpacaPaperState> {
     const state = createInitialState();
     const acct = await getAccount();
-    if (acct) {
-        state.account.initialBalance = parseFloat(acct.equity);
-        state.account.equity = parseFloat(acct.equity);
-        state.account.cash = parseFloat(acct.cash);
-    }
+    const capped = acct
+        ? Math.min(parseFloat(acct.equity) || CONFIG.maxCapital, CONFIG.maxCapital)
+        : CONFIG.maxCapital;
+    state.account.initialBalance = capped;
+    state.account.equity = capped;
+    state.account.cash = capped;
     await saveAlpacaState(state);
     return state;
 }

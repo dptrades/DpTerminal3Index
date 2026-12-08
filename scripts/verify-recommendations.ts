@@ -1,6 +1,5 @@
 import path from 'path';
 import fs from 'fs';
-import fetch from 'node-fetch';
 
 // Load environment variables from .env.local
 const envPath = path.resolve(__dirname, '../.env.local');

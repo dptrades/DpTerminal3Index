@@ -2,19 +2,17 @@ import { NextResponse } from 'next/server';
 import { scanAlphaHunter } from '@/lib/conviction';
 import { sendEmailAlert } from '@/lib/notifications';
 import { localDateString } from '@/lib/localdate';
+import { verifyCronAuth } from '@/lib/api-auth';
 
 /**
  * Alpha Hunter Daily Report Cron
  * Runs at 9:35 AM ET to send the top 25 picks to the configured email list.
  */
 export async function GET(request: Request) {
-    // Verify cron secret
-    const authHeader = request.headers.get('authorization');
-    const cronSecret = process.env.CRON_SECRET;
-
-    if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+    const authError = verifyCronAuth(request);
+    if (authError) {
         console.log('[Alpha Hunter Report] Unauthorized');
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        return authError;
     }
 
     console.log('[Alpha Hunter Report] Starting daily report generation...');
@@ -59,9 +57,6 @@ export async function GET(request: Request) {
 
     } catch (error) {
         console.error('[Alpha Hunter Report] Error:', error);
-        return NextResponse.json({
-            error: 'Report generation failed',
-            details: error instanceof Error ? error.message : 'Unknown error'
-        }, { status: 500 });
+        return NextResponse.json({ error: 'Report generation failed' }, { status: 500 });
     }
 }

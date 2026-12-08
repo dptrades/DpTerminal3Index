@@ -5,6 +5,7 @@ import {
     logDailyPerformance,
     sendDailySummary
 } from '@/lib/paper-trading';
+import { verifyCronAuth } from '@/lib/api-auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,16 +17,11 @@ export async function GET(request: Request) {
     if (process.env.VERCEL === '1') {
         return NextResponse.json({ error: 'Auto-trade is disabled in the Vercel production app' }, { status: 403 });
     }
-    // Verify cron secret (Vercel sends this header)
-    const authHeader = request.headers.get('authorization');
-    const cronSecret = process.env.CRON_SECRET;
 
-    // In production, verify the secret
-    if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
-        if (process.env.NODE_ENV === 'production') {
-            console.log('[Cron Paper-Trade] Unauthorized request');
-            return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-        }
+    const authError = verifyCronAuth(request);
+    if (authError) {
+        console.log('[Cron Paper-Trade] Unauthorized request');
+        return authError;
     }
 
     const { searchParams } = new URL(request.url);
@@ -78,7 +74,7 @@ export async function GET(request: Request) {
         console.error('[Cron Paper-Trade] Error:', error);
         return NextResponse.json({
             success: false,
-            error: error instanceof Error ? error.message : 'Unknown error',
+            error: 'Cron paper-trade execution failed',
             timestamp: new Date().toISOString()
         }, { status: 500 });
     }

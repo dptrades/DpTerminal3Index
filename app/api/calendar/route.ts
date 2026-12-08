@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
 import { finnhubClient } from '@/lib/finnhub';
 
-// ─── 2026 Known Major Event Schedules ────────────────────────────────────────
+// ─── 2026–2028 FOMC Meeting Schedules ─────────────────────────────────────────
 
-const FOMC_DATES_2026 = [
+const FOMC_DATES = [
+  // 2026
   { date: "2026-01-28", label: "FOMC Decision", type: "fomc" },
   { date: "2026-03-19", label: "FOMC Decision", type: "fomc" },
   { date: "2026-05-07", label: "FOMC Decision", type: "fomc" },
@@ -12,7 +13,21 @@ const FOMC_DATES_2026 = [
   { date: "2026-09-17", label: "FOMC Decision", type: "fomc" },
   { date: "2026-10-29", label: "FOMC Decision", type: "fomc" },
   { date: "2026-12-10", label: "FOMC Decision", type: "fomc" },
+  // 2027 (Tentative Federal Reserve schedule)
+  { date: "2027-01-27", label: "FOMC Decision", type: "fomc" },
+  { date: "2027-03-17", label: "FOMC Decision", type: "fomc" },
+  { date: "2027-04-28", label: "FOMC Decision", type: "fomc" },
+  { date: "2027-06-09", label: "FOMC Decision", type: "fomc" },
+  { date: "2027-07-28", label: "FOMC Decision", type: "fomc" },
+  { date: "2027-09-15", label: "FOMC Decision", type: "fomc" },
+  { date: "2027-10-27", label: "FOMC Strategy Meeting", type: "fomc" },
+  { date: "2027-11-17", label: "FOMC Decision", type: "fomc" },
+  // 2028 (First scheduled meeting)
+  { date: "2028-01-26", label: "FOMC Decision", type: "fomc" },
 ];
+
+const CALENDAR_CACHE_TTL = 6 * 60 * 60 * 1000; // 6 hours slow-tier cache
+let calendarCache: { dateKey: string; payload: Record<string, unknown>; timestamp: number } | null = null;
 
 // Major economic reports approximate dates (updated for 2026)
 const ECONOMIC_EVENTS_2026 = [
@@ -117,6 +132,19 @@ export async function GET() {
     // Determine "today" and "end of this week" (Sunday ET)
     const todayStr = toDateStr(now);
 
+    if (
+      calendarCache &&
+      calendarCache.dateKey === todayStr &&
+      Date.now() - calendarCache.timestamp < CALENDAR_CACHE_TTL
+    ) {
+      return NextResponse.json(calendarCache.payload, {
+        headers: {
+          'Cache-Control': 'public, s-maxage=21600, stale-while-revalidate=3600',
+          'X-Cache': 'HIT',
+        },
+      });
+    }
+
     // Get end of this week (upcoming Sunday)
     const dayOfWeek = now.getDay(); // 0=Sun
     const daysUntilSunday = 7 - dayOfWeek;
@@ -141,7 +169,7 @@ export async function GET() {
 
     // Build calendar of events
     const allEvents = [
-      ...FOMC_DATES_2026,
+      ...FOMC_DATES,
       ...mappedFinnhub,
       ...ECONOMIC_EVENTS_2026,
       ...buildOPEXEvents(year),
@@ -172,12 +200,25 @@ export async function GET() {
     const tripleThisWeek = weekEvents.some(e => e.label === "Triple Witching");
     const weekRisk = fomcThisWeek && tripleThisWeek ? "Extreme" : fomcThisWeek || tripleThisWeek ? "High" : weekEvents.some(e => e.type === "macro") ? "Moderate" : "Low";
 
-    return NextResponse.json({
+    const payload = {
       today: todayStr,
       weekRisk,
       todayEvents,
       weekEvents,
       nextWeekEvents,
+    };
+
+    calendarCache = {
+      dateKey: todayStr,
+      payload,
+      timestamp: Date.now(),
+    };
+
+    return NextResponse.json(payload, {
+      headers: {
+        'Cache-Control': 'public, s-maxage=21600, stale-while-revalidate=3600',
+        'X-Cache': 'MISS',
+      },
     });
   } catch (error) {
     console.error("Calendar API Error:", error);

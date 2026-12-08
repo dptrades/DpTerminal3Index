@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { Activity, TrendingUp, TrendingDown, Info, X } from 'lucide-react';
 import { REFRESH_INTERVALS, isMarketActive } from '../lib/refresh-utils';
 import RefreshClock from './RefreshClock';
@@ -73,54 +74,53 @@ export default function SidebarInternals({ onSectorClick, isOpen, refreshTrigger
         bullishPercent: number;
     } | null>(null);
     const [activeLogic, setActiveLogic] = useState<'bullish' | 'breadth' | null>(null);
+    const lastFetchedRef = useRef<number>(0);
+    const lastRefreshTriggerRef = useRef<number | undefined>(refreshTrigger);
 
     useEffect(() => {
         // HYBRID POWER SETUP: JIT Telemetry
-        // Only fetch if the sidebar is actually open to save API usage
         if (!isOpen) return;
+
+        const controller = new AbortController();
+        const manualRefresh = refreshTrigger !== lastRefreshTriggerRef.current;
+        lastRefreshTriggerRef.current = refreshTrigger;
 
         const fetchInternals = async () => {
             try {
-                // Fetch market internals (VIX, indices)
-                const internalsRes = await fetch('/api/market-internals');
-                if (internalsRes.ok) {
+                const internalsRes = await fetch('/api/market-internals', { signal: controller.signal });
+                if (internalsRes.ok && !controller.signal.aborted) {
                     const data = await internalsRes.json();
                     setInternals(data);
                 }
-            } catch (e) {
+            } catch (e: unknown) {
+                if ((e as Error)?.name === 'AbortError') return;
                 console.error("Failed to fetch internals", e);
             }
         };
 
         const fetchConvictionStats = async () => {
             try {
-                // Fetch conviction data for breadth calculation (Use Alpha-Hunter for broad 150+ stock coverage)
-                const res = await fetch('/api/alpha-hunter?all=true');
-                if (!res.ok) return;
+                const res = await fetch('/api/alpha-hunter?all=true', { signal: controller.signal });
+                if (!res.ok || controller.signal.aborted) return;
                 const data = await res.json();
 
-                if (Array.isArray(data)) {
-                    // Update stocks with normalized sector
+                if (Array.isArray(data) && !controller.signal.aborted) {
                     const normalizedData = data.map((s: any) => ({
                         ...s,
                         sector: normalizeSector(s.sector || 'Other')
                     }));
 
-                    // 1. Breadth Logic
                     const marketStocks = normalizedData.filter((s: any) =>
                         GICS_SECTORS.includes(s.sector)
                     );
 
                     const advancers = marketStocks.filter((s: any) => s.change24h > 0).length;
                     const decliners = marketStocks.filter((s: any) => s.change24h < 0).length;
-
-                    // Bullish Trend %
                     const bullCount = marketStocks.filter((s: any) => s.metrics?.trend === 'BULLISH').length;
                     const bullishPercent = marketStocks.length > 0 ? (bullCount / marketStocks.length) * 100 : 0;
 
                     setConvictionStats({ advancers, decliners, bullishPercent });
 
-                    // 2. Sector Logic
                     const groups: Record<string, any[]> = {};
                     normalizedData.forEach(stock => {
                         const sector = stock.sector;
@@ -139,24 +139,31 @@ export default function SidebarInternals({ onSectorClick, isOpen, refreshTrigger
 
                     setSectors(sectorList);
                 }
-            } catch (e) {
+            } catch (e: unknown) {
+                if ((e as Error)?.name === 'AbortError') return;
                 console.error("Failed to fetch conviction stats", e);
             }
         };
 
-        // Trigger immediate fetch on "Open" or "Manual Refresh"
-        fetchInternals();
-        fetchConvictionStats();
+        const now = Date.now();
+        if (manualRefresh || now - lastFetchedRef.current >= 60_000) {
+            lastFetchedRef.current = now;
+            fetchInternals();
+            fetchConvictionStats();
+        }
 
-        // Standard background sync (15 mins) only while open
         const syncInterval = setInterval(() => {
-            if (isOpen && isMarketActive()) {
+            if (isOpen && isMarketActive() && (typeof document === 'undefined' || !document.hidden)) {
+                lastFetchedRef.current = Date.now();
                 fetchInternals();
                 fetchConvictionStats();
             }
         }, REFRESH_INTERVALS.WIDGETS);
 
-        return () => clearInterval(syncInterval);
+        return () => {
+            controller.abort();
+            clearInterval(syncInterval);
+        };
     }, [isOpen, refreshTrigger]);
 
     if (!internals) return (
@@ -287,9 +294,9 @@ export default function SidebarInternals({ onSectorClick, isOpen, refreshTrigger
                 )}
             </div>
 
-            {/* Logic Explanation Modal */}
-            {activeLogic && (
-                <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+            {/* Logic Explanation Modal (portaled to body so sidebar overflow/transform doesn't clip it) */}
+            {activeLogic && typeof document !== 'undefined' && createPortal(
+                <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
                     <div className="absolute inset-0 bg-black/80 backdrop-blur-md" onClick={() => setActiveLogic(null)} />
                     <div className="relative z-50 bg-gray-900 border border-gray-700/50 rounded-2xl max-w-md w-full shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200">
                         <div className={`p-1 bg-gradient-to-r ${activeLogic === 'bullish' ? 'from-blue-500 to-emerald-500' : 'from-emerald-500 to-red-500'}`} />
@@ -314,21 +321,21 @@ export default function SidebarInternals({ onSectorClick, isOpen, refreshTrigger
                                     <>
                                         <div className="p-4 rounded-xl bg-blue-500/10 border border-blue-500/20">
                                             <p className="text-[15px] text-white font-medium leading-relaxed">
-                                                This monitors our curated universe of **~150 Institutional Mega-Caps** to measure structural market health.
+                                                This monitors our curated universe of <strong>~150 Institutional Mega-Caps</strong> to measure structural market health.
                                             </p>
                                         </div>
                                         <div className="space-y-4 pt-2">
                                             <div className="flex items-start gap-3">
                                                 <div className="w-2 h-2 rounded-full bg-blue-400 mt-1.5 flex-shrink-0 shadow-[0_0_8px_rgba(96,165,250,0.6)]" />
-                                                <p className="text-sm text-gray-100 leading-snug">Calculates the percentage of these leading stocks currently trading above both their **50-day and 200-day EMAs**.</p>
+                                                <p className="text-sm text-gray-100 leading-snug">Calculates the percentage of these leading stocks currently trading above both their <strong>50-day and 200-day EMAs</strong>.</p>
                                             </div>
                                             <div className="flex items-start gap-3">
                                                 <div className="w-2 h-2 rounded-full bg-blue-400 mt-1.5 flex-shrink-0 shadow-[0_0_8px_rgba(96,165,250,0.6)]" />
-                                                <p className="text-sm text-gray-100 leading-snug">A reading **above 50%** means the majority of the market's "General" stocks are in a technical uptrend.</p>
+                                                <p className="text-sm text-gray-100 leading-snug">A reading <strong>above 50%</strong> means the majority of the market&apos;s &quot;General&quot; stocks are in a technical uptrend.</p>
                                             </div>
                                             <div className="flex items-start gap-3">
                                                 <div className="w-2 h-2 rounded-full bg-amber-400 mt-1.5 flex-shrink-0 shadow-[0_0_8px_rgba(251,191,36,0.6)]" />
-                                                <p className="text-sm text-gray-100 leading-snug">**Warning Signal**: If the index is rising but Bullish % is falling, it indicates "Narrow Breadth" — a potential trap where only 2-3 stocks are holding up the entire market.</p>
+                                                <p className="text-sm text-gray-100 leading-snug"><strong>Warning Signal</strong>: If the index is rising but Bullish % is falling, it indicates &quot;Narrow Breadth&quot; — a potential trap where only 2-3 stocks are holding up the entire market.</p>
                                             </div>
                                         </div>
                                     </>
@@ -336,21 +343,21 @@ export default function SidebarInternals({ onSectorClick, isOpen, refreshTrigger
                                     <>
                                         <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20">
                                             <p className="text-[15px] text-white font-medium leading-relaxed">
-                                                Breadth tracks the **immediate raw participation** of our ~150 stock mega-cap universe.
+                                                Breadth tracks the <strong>immediate raw participation</strong> of our ~150 stock mega-cap universe.
                                             </p>
                                         </div>
                                         <div className="space-y-4 pt-2">
                                             <div className="flex items-start gap-3">
                                                 <div className="w-2 h-2 rounded-full bg-green-400 mt-1.5 flex-shrink-0 shadow-[0_0_8px_rgba(74,222,128,0.6)]" />
-                                                <p className="text-sm text-gray-100 leading-snug">**Advancers (▲)**: The live count of stocks from our 150-symbol list currently trading **higher** than yesterday's close.</p>
+                                                <p className="text-sm text-gray-100 leading-snug"><strong>Advancers (▲)</strong>: The live count of stocks from our 150-symbol list currently trading <strong>higher</strong> than yesterday&apos;s close.</p>
                                             </div>
                                             <div className="flex items-start gap-3">
                                                 <div className="w-2 h-2 rounded-full bg-red-400 mt-1.5 flex-shrink-0 shadow-[0_0_8px_rgba(248,113,113,0.6)]" />
-                                                <p className="text-sm text-gray-100 leading-snug">**Decliners (▼)**: The live count of stocks from that same list currently trading **lower** than yesterday's close.</p>
+                                                <p className="text-sm text-gray-100 leading-snug"><strong>Decliners (▼)</strong>: The live count of stocks from that same list currently trading <strong>lower</strong> than yesterday&apos;s close.</p>
                                             </div>
                                             <div className="flex items-start gap-3">
                                                 <div className="w-2 h-2 rounded-full bg-white mt-1.5 flex-shrink-0 shadow-[0_0_8px_rgba(255,255,255,0.6)]" />
-                                                <p className="text-sm text-gray-100 leading-snug">The ratio reveals if a rally is "Full Participation" (whole army moving) or a "Fake Out" (just a few names moving).</p>
+                                                <p className="text-sm text-gray-100 leading-snug">The ratio reveals if a rally is &quot;Full Participation&quot; (whole army moving) or a &quot;Fake Out&quot; (just a few names moving).</p>
                                             </div>
                                         </div>
                                     </>
@@ -367,7 +374,8 @@ export default function SidebarInternals({ onSectorClick, isOpen, refreshTrigger
                             </div>
                         </div>
                     </div>
-                </div>
+                </div>,
+                document.body
             )}
         </div>
     );

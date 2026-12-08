@@ -39,7 +39,12 @@ export async function GET(request: Request) {
     // Serve from cache if fresh
     if (!forceRefresh && global._sectorsCache && (now - global._sectorsCache.timestamp < ttl)) {
         return NextResponse.json(global._sectorsCache.data, {
-            headers: { 'X-Cache': 'HIT' }
+            headers: {
+                'X-Cache': 'HIT',
+                'X-Data-Updated-At': new Date(global._sectorsCache.timestamp).toISOString(),
+                'X-Data-Freshness': session === 'OFF' ? 'POST_CLOSE' : 'CACHED',
+                'X-Data-Source': 'Public.com',
+            }
         });
     }
 
@@ -66,14 +71,24 @@ export async function GET(request: Request) {
         global._sectorsCache = { data: stocks, timestamp: now };
 
         return NextResponse.json(stocks, {
-            headers: { 'X-Cache': 'MISS' }
+            headers: {
+                'X-Cache': 'MISS',
+                'X-Data-Updated-At': new Date(now).toISOString(),
+                'X-Data-Freshness': session === 'OFF' ? 'POST_CLOSE' : 'LIVE',
+                'X-Data-Source': 'Public.com',
+            }
         });
     } catch (e) {
         console.error('[/api/sectors] Failed:', e);
         // Serve stale cache on error rather than returning nothing
         if (global._sectorsCache) {
             return NextResponse.json(global._sectorsCache.data, {
-                headers: { 'X-Cache': 'STALE' }
+                headers: {
+                    'X-Cache': 'STALE',
+                    'X-Data-Updated-At': new Date(global._sectorsCache.timestamp).toISOString(),
+                    'X-Data-Freshness': 'CACHED',
+                    'X-Data-Source': 'Public.com',
+                }
             });
         }
         return NextResponse.json({ error: 'Failed to fetch sector data' }, { status: 500 });

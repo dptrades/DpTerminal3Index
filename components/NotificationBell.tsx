@@ -253,7 +253,7 @@ export default function NotificationBell() {
                     {/* Footer */}
                     <div className="p-2.5 bg-gray-950/60 border-t border-gray-800/80 text-center">
                         <span className="text-[9px] text-gray-400 font-mono uppercase tracking-wider">
-                            Intraday Pulse Polling: Active
+                            Alerts &amp; Event Log
                         </span>
                     </div>
                 </div>,

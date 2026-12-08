@@ -25,6 +25,8 @@ export interface ConvictionStock {
     name: string;
     price: number;
     score: number; // 0-100
+    vixLevel?: number;
+    vixRegime?: string;
 
     // Category Scores
     technicalScore: number;

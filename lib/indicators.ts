@@ -1,27 +1,27 @@
 import { OHLCVData, IndicatorData, ConfluenceResult, MultiTimeframeConfluenceResult } from '../types/financial';
 import { EMA, RSI, MACD, BollingerBands, ADX } from 'technicalindicators';
 
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { bullish } from 'technicalindicators/lib/candlestick/Bullish';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { bearish } from 'technicalindicators/lib/candlestick/Bearish';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { doji } from 'technicalindicators/lib/candlestick/Doji';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { hammerpattern } from 'technicalindicators/lib/candlestick/HammerPattern';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { shootingstar } from 'technicalindicators/lib/candlestick/ShootingStar';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { bullishengulfingpattern } from 'technicalindicators/lib/candlestick/BullishEngulfingPattern';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { bearishengulfingpattern } from 'technicalindicators/lib/candlestick/BearishEngulfingPattern';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { morningstar } from 'technicalindicators/lib/candlestick/MorningStar';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { eveningstar } from 'technicalindicators/lib/candlestick/EveningStar';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { piercingline } from 'technicalindicators/lib/candlestick/PiercingLine';
-// @ts-ignore
+// @ts-expect-error technicalindicators candlestick submodule lacks type declarations
 import { darkcloudcover } from 'technicalindicators/lib/candlestick/DarkCloudCover';
 
 import { calculateAnchoredVWAP, VWAPAnchor } from './vwap'; export const calculateIndicators = (data: OHLCVData[], vwapAnchor: VWAPAnchor = 'none'): IndicatorData[] => {
@@ -562,7 +562,7 @@ export function calculateMultiTimeframeConfluence(timeframes: IndicatorData[]): 
     else if (totalScore < 35) finalTrend = 'BEARISH';
 
     // Execution Action logic
-    let executionAction: 'BUY' | 'WAIT' = 'WAIT';
+    let executionAction: 'BUY' | 'SELL' | 'WAIT' = 'WAIT';
     const executionReasons: string[] = [];
 
     const isStrongBull = totalScore > 70;
@@ -574,11 +574,16 @@ export function calculateMultiTimeframeConfluence(timeframes: IndicatorData[]): 
     const rsi1d = tfMap['1d']?.rsi14 || 50;
     const rsiOverextended = (finalTrend === 'BULLISH' && rsi1d > 75) || (finalTrend === 'BEARISH' && rsi1d < 25);
 
-    if (finalTrend !== 'NEUTRAL' && (isStrongBull || isStrongBear) && isAgree1d && isAgree1w && !rsiOverextended) {
+    if (finalTrend === 'BULLISH' && isStrongBull && isAgree1d && isAgree1w && !rsiOverextended) {
         executionAction = 'BUY';
-        executionReasons.push(`High conviction ${finalTrend.toLowerCase()} alignment across Daily and Weekly.`);
+        executionReasons.push(`High conviction bullish alignment across Daily and Weekly.`);
         executionReasons.push(`Volume and Momentum are in synchronization.`);
-        executionReasons.push(`Market structure supports immediate entry.`);
+        executionReasons.push(`Market structure supports immediate long entry.`);
+    } else if (finalTrend === 'BEARISH' && isStrongBear && isAgree1d && isAgree1w && !rsiOverextended) {
+        executionAction = 'SELL';
+        executionReasons.push(`High conviction bearish alignment across Daily and Weekly.`);
+        executionReasons.push(`Volume and Momentum confirm downward pressure.`);
+        executionReasons.push(`Market structure favors downside or hedging exposure.`);
     } else {
         executionAction = 'WAIT';
         if (finalTrend === 'NEUTRAL') {

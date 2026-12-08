@@ -7,6 +7,8 @@ import { getLatestPrice } from './alpaca-trading';
 import { getSectorMap } from './constants';
 import { sendEmailAlert } from './notifications';
 import { saveToBlob, getFromBlob } from './blob-storage';
+import { localDateString } from './localdate';
+import { validateTicker } from './validation';
 
 const yahooFinance = new YahooFinance();
 
@@ -113,8 +115,9 @@ export async function updatePositionsAndExits(): Promise<{ closedTrades: PaperHi
             }
 
             const currentPrice = priceModule.regularMarketPrice || pos.currentPrice;
-            const high = priceModule.regularMarketDayHigh || currentPrice;
-            const low = priceModule.regularMarketDayLow || currentPrice;
+            const enteredToday = localDateString(new Date(pos.entryTime)) === localDateString();
+            const high = enteredToday ? currentPrice : (priceModule.regularMarketDayHigh || currentPrice);
+            const low = enteredToday ? currentPrice : (priceModule.regularMarketDayLow || currentPrice);
 
             pos.currentPrice = currentPrice;
 
@@ -122,7 +125,7 @@ export async function updatePositionsAndExits(): Promise<{ closedTrades: PaperHi
             if (low <= pos.stopLoss) {
                 // Stop Loss Hit
                 const pnl = pos.qty * (pos.stopLoss - pos.entryPrice);
-                const pnlPercent = ((pos.stopLoss - pos.entryPrice) / pos.entryPrice) * 100;
+                const pnlPercent = pos.entryPrice > 0 ? ((pos.stopLoss - pos.entryPrice) / pos.entryPrice) * 100 : 0;
                 updatedCash += pos.qty * pos.stopLoss;
 
                 const historyEntry: PaperHistoryEntry = {
@@ -148,7 +151,7 @@ export async function updatePositionsAndExits(): Promise<{ closedTrades: PaperHi
             } else if (high >= pos.targetProfit) {
                 // Target Profit Hit
                 const pnl = pos.qty * (pos.targetProfit - pos.entryPrice);
-                const pnlPercent = ((pos.targetProfit - pos.entryPrice) / pos.entryPrice) * 100;
+                const pnlPercent = pos.entryPrice > 0 ? ((pos.targetProfit - pos.entryPrice) / pos.entryPrice) * 100 : 0;
                 updatedCash += pos.qty * pos.targetProfit;
 
                 const historyEntry: PaperHistoryEntry = {
@@ -293,7 +296,28 @@ export async function runSimulatedMorningScan(): Promise<{ enteredTrades: PaperH
         const maxQtyByNotional = Math.floor(maxNotional / price);
         qty = Math.min(qty, maxQtyByNotional);
 
-        if (qty <= 0) continue;
+        // Apply Earnings Position Size Multiplier
+        let sizeMultiplier = 1.0;
+        if (candidate.suggestedOption?.earningsModifier) {
+            sizeMultiplier = candidate.suggestedOption.earningsModifier.positionSizeMultiplier;
+            console.log(`[Paper-Trading] ${symbol}: Sizing multiplier from suggested option: ${sizeMultiplier} (Zone: ${candidate.suggestedOption.earningsModifier.zone})`);
+        } else {
+            // Fallback checking in case option recommendation is not populated
+            const { daysUntilEarnings } = await getEarningsInfo(symbol);
+            if (daysUntilEarnings >= 8 && daysUntilEarnings <= 14) {
+                sizeMultiplier = 0.5;
+                console.log(`[Paper-Trading] ${symbol}: Sizing multiplier fallback (Yellow Zone, earnings in ${daysUntilEarnings}d): ${sizeMultiplier}`);
+            } else if (daysUntilEarnings >= 0 && daysUntilEarnings <= 7) {
+                sizeMultiplier = 0.0;
+                console.log(`[Paper-Trading] ${symbol}: Sizing multiplier fallback (Red Zone blackout, earnings in ${daysUntilEarnings}d): ${sizeMultiplier}`);
+            }
+        }
+        qty = Math.floor(qty * sizeMultiplier);
+
+        if (qty <= 0) {
+            console.log(`[Paper-Trading] Skipping ${symbol}: Quantity scaled to 0 (Sizing multiplier: ${sizeMultiplier})`);
+            continue;
+        }
 
         const estimatedCost = qty * price;
         if (portfolio.account.cash < estimatedCost) {
@@ -360,12 +384,29 @@ export async function executeSimulatedManualTrade(params: {
     stopLoss?: number;
     targetProfit?: number;
 }): Promise<{ success: boolean; error?: string; order?: PaperHistoryEntry }> {
+    const symbol = validateTicker(params.symbol);
+    if (!symbol) {
+        return { success: false, error: 'Invalid ticker symbol' };
+    }
+    if (!Number.isInteger(params.qty) || params.qty <= 0 || params.qty > 10000) {
+        return { success: false, error: 'Quantity must be a positive integer (1-10000)' };
+    }
+
     const portfolio = await loadPaperPortfolio();
-    const symbol = params.symbol.toUpperCase();
+    if (portfolio.positions.some(p => p.symbol === symbol)) {
+        return { success: false, error: `Already holding open position in ${symbol}` };
+    }
 
     const price = await getLatestPrice(symbol);
     if (!price) {
         return { success: false, error: `Could not retrieve live price for ${symbol}` };
+    }
+
+    if (params.stopLoss !== undefined && (!Number.isFinite(params.stopLoss) || params.stopLoss <= 0 || params.stopLoss >= price)) {
+        return { success: false, error: `Stop loss must be positive and below entry price ($${price.toFixed(2)})` };
+    }
+    if (params.targetProfit !== undefined && (!Number.isFinite(params.targetProfit) || params.targetProfit <= price)) {
+        return { success: false, error: `Target profit must be above entry price ($${price.toFixed(2)})` };
     }
 
     const estimatedCost = params.qty * price;
@@ -456,16 +497,15 @@ export async function resetPaperPortfolio() {
  * Log daily performance at market close
  */
 export async function logDailyPerformance(): Promise<PaperDailyLog> {
-    const portfolio = await loadPaperPortfolio();
-    
-    // Update prices & check exits first
+    // Update prices & check exits first, then load fresh portfolio so exits aren't overwritten
     const { closedTrades } = await updatePositionsAndExits();
-    
-    const today = new Date().toISOString().split('T')[0];
+    const portfolio = await loadPaperPortfolio();
+
+    const today = localDateString();
     const initialBalance = portfolio.account.initialBalance;
     const currentEquity = portfolio.account.equity;
     const totalPnl = currentEquity - initialBalance;
-    const totalPnlPercent = (totalPnl / initialBalance) * 100;
+    const totalPnlPercent = initialBalance > 0 ? (totalPnl / initialBalance) * 100 : 0;
 
     // Check if we already logged today
     const existingIndex = portfolio.dailyLog.findIndex(l => l.date === today);
@@ -525,14 +565,14 @@ export async function sendDailySummary(timePeriod: 'morning' | 'close', details:
 
     console.log(`[Summary Email Alert]\nSubject: ${subject}\n${message}`);
 
-    // If Resend configured, send email alert
+    // If Resend configured, send email alert (plain text; notifications.ts escapes HTML and converts newlines)
     await sendEmailAlert({
         subject,
-        message: message.replace(/\n/g, '<br/>'),
+        message,
         stocks: portfolio.positions.map(p => ({
             symbol: p.symbol,
             signal: 'HOLD',
-            strength: Math.round(((p.currentPrice - p.entryPrice) / p.entryPrice) * 100)
+            strength: p.entryPrice > 0 ? Math.round(((p.currentPrice - p.entryPrice) / p.entryPrice) * 100) : 0
         }))
     }).catch(e => console.error('[Paper-Trading] Email fail:', e));
 }

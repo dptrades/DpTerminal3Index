@@ -1,19 +1,13 @@
 import { NextResponse } from 'next/server';
 import { scanConviction, scanAlphaHunter } from '@/lib/conviction';
 import { sendMorningBriefAlert } from '@/lib/notifications';
+import { verifyCronAuth } from '@/lib/api-auth';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
-    const authHeader = request.headers.get('authorization');
-    const cronSecret = process.env.CRON_SECRET;
-
-    if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
-        // Allow local testing if bypassing secret
-        if (process.env.NODE_ENV === 'production') {
-            return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-        }
-    }
+    const authError = verifyCronAuth(request);
+    if (authError) return authError;
 
     console.log('[Morning Brief] Starting compilation of morning scan...');
 

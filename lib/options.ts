@@ -4,7 +4,8 @@ import { publicClient, PublicOptionChain } from './public-api';
 import { schwabClient } from './schwab';
 import { calculateConfluenceScore, calculateMultiTimeframeConfluence } from './indicators';
 import { MultiTimeframeConfluenceResult } from '../types/financial';
-import yahooFinance from 'yahoo-finance2';
+import YahooFinance from 'yahoo-finance2';
+const yahooFinance = new YahooFinance();
 export type { OptionRecommendation } from '../types/options';
 
 // In-memory cache for PCR, unusual volume, and earnings dates
@@ -20,6 +21,55 @@ if (!(globalThis as any)._earningsCache) {
 }
 const PCR_CACHE_TTL = 15 * 60 * 1000; // 15 minutes (increased for reliability)
 const EARNINGS_CACHE_TTL = 12 * 60 * 60 * 1000; // 12 hours
+
+/**
+ * Fetches an option chain using Public.com as primary, falling back to Schwab.
+ */
+export async function fetchOptionChainPrimary(
+    symbol: string,
+    targetExpiry?: string
+): Promise<PublicOptionChain | null> {
+    if (publicClient.isConfigured()) {
+        try {
+            const chain = await publicClient.getOptionChain(symbol, targetExpiry);
+            if (chain) return chain;
+        } catch (e) {
+            console.warn(`[Options] Public.com chain fetch failed for ${symbol}:`, e);
+        }
+    }
+    if (schwabClient.isConfigured()) {
+        try {
+            const chain = await schwabClient.getOptionChainNormalized(symbol, targetExpiry);
+            if (chain) return chain;
+        } catch (e) {
+            console.warn(`[Options] Schwab fallback chain fetch failed for ${symbol}:`, e);
+        }
+    }
+    return null;
+}
+
+/**
+ * Fetches option Greeks using Public.com as primary, falling back to Schwab.
+ */
+export async function fetchOptionGreeksPrimary(optionSymbol: string) {
+    if (publicClient.isConfigured()) {
+        try {
+            const greeks = await publicClient.getGreeks(optionSymbol);
+            if (greeks) return greeks;
+        } catch (e) {
+            console.warn(`[Options] Public.com Greeks fetch failed for ${optionSymbol}:`, e);
+        }
+    }
+    if (schwabClient.isConfigured()) {
+        try {
+            const greeks = await schwabClient.getGreeks(optionSymbol);
+            if (greeks) return greeks;
+        } catch (e) {
+            console.warn(`[Options] Schwab fallback Greeks fetch failed for ${optionSymbol}:`, e);
+        }
+    }
+    return null;
+}
 
 /**
  * Fetches (and 12h-caches) the next earnings date for a symbol, plus the number
@@ -54,7 +104,98 @@ export async function getEarningsInfo(symbol: string): Promise<{ earningsDateStr
     return { earningsDateStr, daysUntilEarnings };
 }
 
+/**
+ * Checks if the stock moved >5% on its earnings report (day of or day after).
+ * Uses cleanData if provided to avoid unnecessary API requests.
+ */
+export async function didStockMoveOnEarnings(
+    symbol: string,
+    earningsDateStr: string,
+    cleanData?: any[],
+    direction?: 'CALL' | 'PUT' | 'WAIT'
+): Promise<boolean> {
+    try {
+        let quotes = cleanData;
+
+        // If cleanData is not provided or empty, fetch historical daily chart
+        if (!quotes || quotes.length === 0) {
+            console.log(`[Options] didStockMoveOnEarnings: Fetching daily chart for ${symbol}`);
+            const chartData = await (yahooFinance.chart(symbol, {
+                period1: new Date(Date.now() - 15 * 24 * 3600 * 1000), // last 15 days
+                interval: '1d'
+            }) as Promise<any>).catch(() => null);
+
+            if (chartData?.quotes) {
+                quotes = chartData.quotes.map((q: any) => ({
+                    time: new Date(q.date).getTime(),
+                    open: q.open,
+                    high: q.high,
+                    low: q.low,
+                    close: q.close,
+                    volume: q.volume
+                }));
+            }
+        }
+
+        if (!quotes || quotes.length < 2) return false;
+
+        const earningsTime = new Date(earningsDateStr).getTime();
+        const oneDayMs = 24 * 3600 * 1000;
+
+        // Find index of the bar closest to earnings date
+        let closestIdx = -1;
+        let minDiff = Infinity;
+
+        for (let i = 0; i < quotes.length; i++) {
+            const q = quotes[i];
+            if (!q.time || q.close == null || q.open == null) continue;
+            const diff = Math.abs(q.time - earningsTime);
+            if (diff < minDiff) {
+                minDiff = diff;
+                closestIdx = i;
+            }
+        }
+
+        // Make sure the closest bar is within a reasonable distance (e.g. 3 days) of the earnings date
+        if (closestIdx === -1 || minDiff > 3 * oneDayMs) return false;
+
+        const matchesDirection = (signedReturn: number): boolean => {
+            if (direction === 'CALL') return signedReturn >= 0.05;
+            if (direction === 'PUT') return signedReturn <= -0.05;
+            return Math.abs(signedReturn) >= 0.05;
+        };
+
+        // Check the daily return on the closest bar (earnings day) and the next bar (post-earnings reaction)
+        if (closestIdx > 0) {
+            const prevBar = quotes[closestIdx - 1];
+            if (prevBar && prevBar.close) {
+                const dayReturn = (quotes[closestIdx].close - prevBar.close) / prevBar.close;
+                if (matchesDirection(dayReturn)) {
+                    console.log(`[Options] ${symbol}: Earnings move confirmed on earnings day (${(dayReturn * 100).toFixed(1)}%)`);
+                    return true;
+                }
+            }
+        }
+
+        if (closestIdx + 1 < quotes.length) {
+            const currBar = quotes[closestIdx];
+            const nextBar = quotes[closestIdx + 1];
+            if (currBar && currBar.close && nextBar && nextBar.close) {
+                const nextReturn = (nextBar.close - currBar.close) / currBar.close;
+                if (matchesDirection(nextReturn)) {
+                    console.log(`[Options] ${symbol}: Earnings move confirmed on post-earnings reaction day (${(nextReturn * 100).toFixed(1)}%)`);
+                    return true;
+                }
+            }
+        }
+    } catch (e) {
+        console.error(`[Options] Error verifying earnings movement for ${symbol}:`, e);
+    }
+    return false;
+}
+
 // Force server rebuild: 1
+
 export function getNextMonthlyExpiry(): string {
     const d = new Date();
     d.setHours(12, 0, 0, 0); // Normalize to noon to prevent UTC rollover issues
@@ -103,7 +244,8 @@ export async function generateOptionSignal(
     industryTrend?: 'bullish' | 'bearish' | 'neutral',
     socialConfirmations?: number,
     skipCache: boolean = false,
-    allTimeframes?: IndicatorData[]
+    allTimeframes?: IndicatorData[],
+    cleanData?: any[]
 ): Promise<OptionRecommendation> {
     const effectiveAtr = (atr && !isNaN(atr) && atr > 0) ? atr : (currentPrice * 0.02);
 
@@ -128,16 +270,43 @@ export async function generateOptionSignal(
         direction = 'WAIT';
     }
 
-    // ── Earnings Calendar Protection ──
-    // Fetch/cache logic lives in getEarningsInfo() so the equity auto-trade path
-    // can reuse the identical cached lookup for its own blackout check.
-    let earningsFilterTriggered = false;
-    const { earningsDateStr, daysUntilEarnings } = symbol
-        ? await getEarningsInfo(symbol)
-        : { earningsDateStr: null as string | null, daysUntilEarnings: -1 };
+    // ── Earnings Calendar Protection & Modifier ──
+    let earningsDateStr: string | null = null;
+    let daysUntilEarnings = -1;
+    if (symbol) {
+        const info = await getEarningsInfo(symbol);
+        earningsDateStr = info.earningsDateStr;
+        daysUntilEarnings = info.daysUntilEarnings;
+    }
 
-    // Strict Deferral Check (Earnings <= 7 days away)
-    if (direction !== 'WAIT' && daysUntilEarnings >= 0 && daysUntilEarnings <= 7) {
+    // Construct Earnings Modifier
+    let zone: 'GREEN' | 'YELLOW' | 'RED' | 'POST_EARNINGS' = 'GREEN';
+    let positionSizeMultiplier = 1.0;
+    let confidenceFloor = 50;
+    let driftBonus = 0;
+
+    if (symbol && earningsDateStr) {
+        if (daysUntilEarnings >= 0 && daysUntilEarnings <= 7) {
+            zone = 'RED';
+            positionSizeMultiplier = 0.0;
+            confidenceFloor = 999; // Blackout
+        } else if (daysUntilEarnings >= 8 && daysUntilEarnings <= 14) {
+            zone = 'YELLOW';
+            positionSizeMultiplier = 0.5;
+            confidenceFloor = 65;
+        } else if (daysUntilEarnings >= -3 && daysUntilEarnings <= -1) {
+            zone = 'POST_EARNINGS';
+            const movedFivePercent = await didStockMoveOnEarnings(symbol, earningsDateStr, cleanData, direction);
+            if (movedFivePercent) {
+                driftBonus = 5;
+            }
+        }
+    }
+
+    const earningsModifier = { zone, positionSizeMultiplier, confidenceFloor, driftBonus };
+
+    let earningsFilterTriggered = false;
+    if (direction !== 'WAIT' && zone === 'RED') {
         earningsFilterTriggered = true;
         direction = 'WAIT';
     }
@@ -163,7 +332,8 @@ export async function generateOptionSignal(
             technicalConfirmations: 0,
             fundamentalConfirmations: fundamentalConfirmations || 1,
             socialConfirmations: socialConfirmations || 1, dte: 30,
-            earningsDate: earningsDateStr || undefined
+            earningsDate: earningsDateStr || undefined,
+            earningsModifier
         };
     }
 
@@ -171,13 +341,10 @@ export async function generateOptionSignal(
     const techConfirmations = signals.length;
 
     // ── 1. Pre-fetch option chain (needed for IV, DTE, and delta-strike) ───────
-    let chain: any = null;
+    let chain: PublicOptionChain | null = null;
     if (symbol) {
         try {
-            chain = schwabClient.isConfigured()
-                ? await schwabClient.getOptionChainNormalized(symbol)
-                : null;
-            if (!chain) chain = await publicClient.getOptionChain(symbol);
+            chain = await fetchOptionChainPrimary(symbol);
         } catch (_) { }
     }
 
@@ -298,9 +465,7 @@ export async function generateOptionSignal(
     // Attempt 2: If we still don't have an option, do a targeted fetch for our explicitly chosen expiry.
     if (!realOption && symbol) {
         try {
-            const freshChain = schwabClient.isConfigured()
-                ? await schwabClient.getOptionChainNormalized(symbol, expiry)
-                : await publicClient.getOptionChain(symbol, expiry);
+            const freshChain = await fetchOptionChainPrimary(symbol, expiry);
             if (freshChain?.options?.[expiry]) tryFindDeltaStrike(freshChain, expiry);
         } catch (_) { }
     }
@@ -330,12 +495,9 @@ export async function generateOptionSignal(
         if (realOption.greeks?.delta && realOption.greeks.delta !== 0) {
             probabilityITM = Math.abs(realOption.greeks.delta);
         } else {
-            // Try Schwab → Public.com for Greeks
+            // Try Public.com → Schwab for Greeks
             try {
-                let greeks = schwabClient.isConfigured()
-                    ? await schwabClient.getGreeks(realOption.symbol)
-                    : null;
-                if (!greeks) greeks = await publicClient.getGreeks(realOption.symbol);
+                const greeks = await fetchOptionGreeksPrimary(realOption.symbol);
                 if (greeks) {
                     realOption.greeks = greeks;
                     probabilityITM = Math.abs(greeks.delta);
@@ -359,7 +521,8 @@ export async function generateOptionSignal(
             // pass the chain down from the caller to avoid repeat API calls.
             // The Schwab/Public caches mitigate this in practice, but cold-start is expensive.
             // Pass minDte = 14 to prevent lotto plays from hijacking the main signal.
-            const topCandidates = await findTopOptions(symbol, currentPrice, direction as any, rsi, skipCache, chain, 14);
+            const discoveryTrend = direction === 'CALL' ? 'bullish' : 'bearish';
+            const topCandidates = await findTopOptions(symbol, currentPrice, discoveryTrend, rsi, skipCache, chain, 14);
             if (topCandidates.length > 0) {
                 // Look for a top candidate that matches our direction and has massive volume
                 const flowUpgrade = topCandidates.find(c =>
@@ -416,8 +579,8 @@ export async function generateOptionSignal(
     }
 
     let pcrNote = '';
-    if (pcr) {
-        const pv = pcr.volumeRatio;
+    if (pcr && (pcr.totalCalls > 0 || pcr.totalPuts > 0)) {
+        const pv = pcr.totalCalls === 0 && pcr.totalPuts > 0 ? 99 : pcr.volumeRatio;
         if (isCall && pv < 0.6) { confidence += 8; pcrNote = ` PCR ${pv} (bullish flow).`; }
         else if (isCall && pv > 1.0) { confidence -= 5; pcrNote = ` PCR ${pv} (bearish flow—caution).`; }
         else if (!isCall && pv > 1.0) { confidence += 8; pcrNote = ` PCR ${pv} (bearish flow aligns).`; }
@@ -455,12 +618,10 @@ export async function generateOptionSignal(
         }
     }
 
-    confidence = Math.min(99, Math.max(50, Math.round(confidence)));
-
     // ── Earnings Calendar Warning Check (Earnings within Option Lifespan but > 7 days) ──
     let earningsWarning = false;
     if (daysUntilEarnings > 7 && daysUntilEarnings <= finalDte) {
-        confidence = Math.max(50, confidence - 15);
+        confidence -= 15;
         earningsWarning = true;
     }
 
@@ -468,21 +629,52 @@ export async function generateOptionSignal(
     let thetaRisk: 'HIGH' | 'MODERATE' | 'NONE' = 'NONE';
     let thetaNote = '';
     if (finalDte < 7) {
-        confidence = Math.max(50, confidence - 20);
+        confidence -= 20;
         thetaRisk = 'HIGH';
         thetaNote = ` ⚠️ Theta Warning: Extremely short DTE (${finalDte} days). High time decay active.`;
     } else if (finalDte < 14) {
-        confidence = Math.max(50, confidence - 10);
+        confidence -= 10;
         thetaRisk = 'MODERATE';
         thetaNote = ` ⚠️ Theta Warning: Short DTE (${finalDte} days). Active time decay.`;
+    }
+
+    confidence = Math.min(99, Math.max(50, Math.round(confidence)));
+
+    // ── Yellow Zone Confidence Threshold Floor ──
+    let yellowZoneConfidenceFilterTriggered = false;
+    if (zone === 'YELLOW' && confidence < 65) {
+        yellowZoneConfidenceFilterTriggered = true;
+        direction = 'WAIT';
+    }
+
+    if (direction === 'WAIT') {
+        let waitReason = `Mixed signals or setup conditions not met.`;
+        if (yellowZoneConfidenceFilterTriggered && earningsDateStr) {
+            const formattedDate = new Date(earningsDateStr).toLocaleDateString();
+            waitReason = `WAIT Setup: Yellow zone (earnings on ${formattedDate}, ${daysUntilEarnings} days away) confidence ${confidence} is below minimum threshold of 65.`;
+        }
+        return {
+            type: 'WAIT',
+            strike: realOption?.strike || intendedStrike,
+            expiry: realOption?.expiration || expiry,
+            confidence: Math.min(confidence, 64),
+            reason: waitReason,
+            technicalConfirmations: techConfirmations,
+            fundamentalConfirmations: fundamentalConfirmations || 1,
+            socialConfirmations: socialConfirmations || 1,
+            dte: finalDte,
+            earningsDate: earningsDateStr || undefined,
+            earningsModifier,
+            thetaRisk: 'NONE'
+        };
     }
 
     // ── 8. EMA-anchored stop loss ──────────────────────────────────────────────
     // Use EMA-50 as a logical support/resistance floor instead of bare ATR
     let stopLoss: number;
     let takeProfit1: number;
-    let spreadSellStrike: number | undefined = undefined;
-    let spreadSellPrice: number | undefined = undefined;
+    const spreadSellStrike: number | undefined = undefined;
+    const spreadSellPrice: number | undefined = undefined;
 
     if (isCall) {
         const ema50Floor = (ema50 && ema50 < currentPrice && ema50 > currentPrice * 0.90)
@@ -543,7 +735,8 @@ export async function generateOptionSignal(
             socialConfirmations: socialConfirmations || 1, dte: finalDte,
             earningsDate: earningsDateStr || undefined,
             positionSizingWarning,
-            thetaRisk
+            thetaRisk,
+            earningsModifier
         };
     }
 
@@ -567,7 +760,8 @@ export async function generateOptionSignal(
             socialConfirmations: socialConfirmations || 1, dte: finalDte,
             earningsDate: earningsDateStr || undefined,
             positionSizingWarning,
-            thetaRisk
+            thetaRisk,
+            earningsModifier
         };
     }
 
@@ -612,7 +806,8 @@ export async function generateOptionSignal(
         optionStopLossPrice,
         optionTakeProfitPrice,
         positionSizingWarning,
-        thetaRisk
+        thetaRisk,
+        earningsModifier
     };
 }
 
@@ -642,10 +837,7 @@ export async function getPutCallRatio(
         // Use pre-fetched chain if available, otherwise fetch fresh
         let chain = preloadedChain ?? null;
         if (!chain) {
-            chain = schwabClient.isConfigured()
-                ? await schwabClient.getOptionChainNormalized(symbol)
-                : null;
-            if (!chain) chain = await publicClient.getOptionChain(symbol);
+            chain = await fetchOptionChainPrimary(symbol);
         }
         if (!chain) throw new Error("No chain data");
 
@@ -713,10 +905,7 @@ export async function calculateGammaSqueezeProbability(
         // Use pre-fetched chain when available — avoids a second full options chain fetch
         let chain = preloadedChain ?? null;
         if (!chain) {
-            chain = schwabClient.isConfigured()
-                ? await schwabClient.getOptionChainNormalized(symbol)
-                : null;
-            if (!chain) chain = await publicClient.getOptionChain(symbol);
+            chain = await fetchOptionChainPrimary(symbol);
         }
 
         // Compute PCR from the same chain (no separate network call)
@@ -727,19 +916,18 @@ export async function calculateGammaSqueezeProbability(
         let score = 0;
         const details: string[] = [];
 
-        // 1. Put/Call Ratio (40 pts)
-        // "< 0.6 (Heavy Call Bias)"
-        if (pcrData.volumeRatio < 0.6) {
+        // 1. Put/Call Ratio (40 pts) — only evaluate when call volume is actually positive
+        if (pcrData.totalCalls > 0 && pcrData.volumeRatio < 0.6) {
             score += 40;
             details.push(`Heavy Call Bias (PCR ${pcrData.volumeRatio})`);
-        } else if (pcrData.volumeRatio < 0.75) {
+        } else if (pcrData.totalCalls > 0 && pcrData.volumeRatio < 0.75) {
             score += 20; // Partial credit
             details.push(`Moderate Call Bias (PCR ${pcrData.volumeRatio})`);
         }
 
         // 2. Relative Volume vs Open Interest (30 pts)
         // "Vol > 100% of Open Interest (New Money)"
-        if (pcrData.totalCalls > 0) {
+        if (pcrData.totalCalls > 0 && currentPrice > 0) {
             const expiry = chain.expirations[0]; // Nearest expiry
             const strikes = chain.options[expiry];
             let nearCallOI = 0;
@@ -757,11 +945,11 @@ export async function calculateGammaSqueezeProbability(
                 }
             }
 
-            // Criteria: Vol > 100% of OI
-            if (nearCallVol > nearCallOI) {
+            // Criteria: Vol > 100% of OI with meaningful liquidity
+            if (nearCallOI > 0 && nearCallVol >= 50 && nearCallVol > nearCallOI) {
                 score += 30;
                 details.push("Aggressive New Money (Vol > OI)");
-            } else if (nearCallVol > nearCallOI * 0.5) {
+            } else if (nearCallOI > 0 && nearCallVol >= 25 && nearCallVol > nearCallOI * 0.5) {
                 score += 15; // Partial credit
                 details.push("Strong Volume Flow");
             }
@@ -799,7 +987,7 @@ export async function calculateGammaSqueezeProbability(
         // 4. Proximity to Resistance (10 pts)
         // "Price within 1% of Resistance (The Trigger)"
         // We use 52-Week High as the major resistance proxy
-        if (fiftyTwoWeekHigh) {
+        if (fiftyTwoWeekHigh && currentPrice > 0) {
             const distFromHigh = (fiftyTwoWeekHigh - currentPrice) / currentPrice;
 
             // "Within 1%" means distFromHigh < 0.01. 
@@ -837,11 +1025,8 @@ export async function findTopOptions(
     try {
         let chain = preloadedChain ?? null;
         if (!chain) {
-            // Schwab (primary, 10-min cache) → Public.com fallback
-            chain = schwabClient.isConfigured()
-                ? await schwabClient.getOptionChainNormalized(symbol)
-                : null;
-            if (!chain) chain = await publicClient.getOptionChain(symbol);
+            // Public.com (primary) → Schwab fallback
+            chain = await fetchOptionChainPrimary(symbol);
         }
         if (!chain) return []; // Return empty if no chain found
 
@@ -861,7 +1046,7 @@ export async function findTopOptions(
             const strikes = chain.options[exp];
             for (const strikeStr in strikes) {
                 const strike = parseFloat(strikeStr);
-                const distance = Math.abs(strike - currentPrice) / currentPrice;
+                const distance = currentPrice > 0 ? Math.abs(strike - currentPrice) / currentPrice : 1;
 
                 // 1. Strict Strike Filter: Only ATM/NTM (within 10%)
                 // Deep OTM lotto plays are often noise despite high volume
@@ -948,13 +1133,8 @@ export async function findTopOptions(
             // If chain came from Schwab, Greeks may already be inline
             // Check if they're populated, otherwise fetch individually
             try {
-                // Try Schwab getGreeks first, then Public.com
-                let greeks = schwabClient.isConfigured()
-                    ? await schwabClient.getGreeks(rec.symbol)
-                    : null;
-                if (!greeks && publicClient.isConfigured()) {
-                    greeks = await publicClient.getGreeks(rec.symbol);
-                }
+                // Fetch Greeks via Public.com primary → Schwab fallback
+                const greeks = await fetchOptionGreeksPrimary(rec.symbol);
 
                 if (greeks) {
                     rec.iv = greeks.impliedVolatility;
@@ -962,11 +1142,11 @@ export async function findTopOptions(
                     rec.reason += ` (Live IV: ${(greeks.impliedVolatility * 100).toFixed(1)}%)`;
                 } else {
                     rec.iv = calculateVolatilityProxy(currentPrice, 0, symbol);
-                    const distFromPrice = Math.abs(currentPrice - rec.strike) / currentPrice;
+                    const distFromPrice = currentPrice > 0 ? Math.abs(currentPrice - rec.strike) / currentPrice : 0;
                     rec.probabilityITM = Math.max(0.1, 0.5 - (distFromPrice * 2));
                 }
             } catch (e) {
-                const distFromPrice = Math.abs(currentPrice - rec.strike) / currentPrice;
+                const distFromPrice = currentPrice > 0 ? Math.abs(currentPrice - rec.strike) / currentPrice : 0;
                 rec.probabilityITM = Math.max(0.1, 0.5 - (distFromPrice * 2));
             }
         }));

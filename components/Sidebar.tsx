@@ -115,9 +115,14 @@ export default function Sidebar({
     const activePage = pathname === '/' ? 'dashboard'
         : pathname.startsWith('/picks') ? 'picks'
             : pathname.startsWith('/conviction') ? 'conviction'
-                : pathname.startsWith('/performance') ? 'performance'
-                    : pathname.startsWith('/terminal') ? 'terminal'
-                        : 'dashboard';
+                : pathname.startsWith('/sectors') ? 'sectors'
+                    : pathname.startsWith('/backtest') ? 'backtest'
+                        : pathname.startsWith('/forward-test') ? 'forward-test'
+                            : pathname.startsWith('/paper-trade') ? 'paper-trade'
+                                : pathname.startsWith('/quality') ? 'quality'
+                                    : pathname.startsWith('/performance') ? 'performance'
+                                        : pathname.startsWith('/terminal') ? 'terminal'
+                                            : 'dashboard';
 
 
 
@@ -182,6 +187,51 @@ export default function Sidebar({
                         }`}
                 >
                     <span className="truncate">✨ Alpha Hunter</span>
+                </Link>
+                <Link
+                    href="/sectors"
+                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-bold transition-all w-full group ${activePage === 'sectors'
+                        ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/30'
+                        : 'text-gray-400 hover:text-cyan-400 hover:bg-cyan-500/10 border border-transparent'
+                        }`}
+                >
+                    <span className="truncate">📊 Sectors</span>
+                </Link>
+                <Link
+                    href="/backtest"
+                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-bold transition-all w-full group ${activePage === 'backtest'
+                        ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                        : 'text-gray-400 hover:text-amber-400 hover:bg-amber-500/10 border border-transparent'
+                        }`}
+                >
+                    <span className="truncate">🧪 Backtest</span>
+                </Link>
+                <Link
+                    href="/forward-test"
+                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-bold transition-all w-full group ${activePage === 'forward-test'
+                        ? 'bg-orange-500/20 text-orange-400 border border-orange-500/30'
+                        : 'text-gray-400 hover:text-orange-400 hover:bg-orange-500/10 border border-transparent'
+                        }`}
+                >
+                    <span className="truncate">⚡ Forward Test</span>
+                </Link>
+                <Link
+                    href="/paper-trade"
+                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-bold transition-all w-full group ${activePage === 'paper-trade'
+                        ? 'bg-green-500/20 text-green-400 border border-green-500/30'
+                        : 'text-gray-400 hover:text-green-400 hover:bg-green-500/10 border border-transparent'
+                        }`}
+                >
+                    <span className="truncate">💵 Paper Trade</span>
+                </Link>
+                <Link
+                    href="/quality"
+                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-bold transition-all w-full group ${activePage === 'quality'
+                        ? 'bg-sky-500/20 text-sky-400 border border-sky-500/30'
+                        : 'text-gray-400 hover:text-sky-400 hover:bg-sky-500/10 border border-transparent'
+                        }`}
+                >
+                    <span className="truncate">🛡️ Data &amp; Quality</span>
                 </Link>
 
 

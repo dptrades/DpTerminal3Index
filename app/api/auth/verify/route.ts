@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { login, verifySignupToken, saveUser } from '@/lib/auth';
+import { safeEqual } from '@/lib/api-auth';
 import { env } from '@/lib/env';
 
 export async function POST(req: Request) {
@@ -22,8 +23,12 @@ export async function POST(req: Request) {
             return NextResponse.json({ error: 'Email mismatch. Please start over.' }, { status: 400 });
         }
 
-        // 3. Verify the Access Key
-        if (code !== env.TRADER_ACCESS_KEY) {
+        // 3. Verify the Access Key (fail-closed, constant-time)
+        if (!env.TRADER_ACCESS_KEY) {
+            console.error('[Auth] TRADER_ACCESS_KEY is not configured');
+            return NextResponse.json({ error: 'Authentication not configured' }, { status: 500 });
+        }
+        if (!safeEqual(typeof code === 'string' ? code : null, env.TRADER_ACCESS_KEY)) {
             return NextResponse.json({ error: 'Invalid Trader Access Key' }, { status: 401 });
         }
 

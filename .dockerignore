@@ -6,4 +6,12 @@ README.md
 .next
 .git
 .env*
-! .env.example
+!.env.example
+data/
+user/
+_review_backup/
+scripts/backtest-data/
+*.tsbuildinfo
+coverage/
+.vercel
+*.log

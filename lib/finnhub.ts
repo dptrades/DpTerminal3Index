@@ -1,5 +1,6 @@
 import { env } from './env';
 import { localDateString, localDateStringOffset } from './localdate';
+import { fetchWithTimeout } from './http';
 
 const FINNHUB_BASE_URL = 'https://finnhub.io/api/v1';
 const API_KEY = env.FINNHUB_API_KEY;
@@ -70,25 +71,40 @@ export interface FinnhubBasicFinancials {
 }
 
 class FinnhubClient {
-    private financialsCache: Map<string, { data: FinnhubBasicFinancials | null; expiry: number }> = new Map();
-    private sentimentCache: Map<string, { data: FinnhubSentiment | null; expiry: number }> = new Map();
+    private financialsCache: Map<string, { data: FinnhubBasicFinancials; expiry: number }> = new Map();
     private readonly CACHE_TTL = 24 * 60 * 60 * 1000;           // 24 hours for fundamentals
-    private readonly SENTIMENT_CACHE_TTL = 30 * 60 * 1000;      // 30 min for sentiment
+    private readonly MAX_CACHE_ENTRIES = 500;
 
     // ── Token-bucket queue: max 55 req/min = 1 every 1.09s ──────────────────
-    // Instead of dropping calls when busy, we stagger them.
     private lastCallAt: number = 0;
+    private throttledUntil: number = 0;
+    private pendingCount: number = 0;
+    private readonly MAX_QUEUE_SIZE = 25;
     private readonly MIN_INTERVAL_MS = 1100; // 1.1s between calls (~54/min, safe under 60)
     private queuePromise: Promise<void> = Promise.resolve();
 
-    private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    private enqueue<T>(fn: () => Promise<T | null>): Promise<T | null> {
+        if (Date.now() < this.throttledUntil) {
+            return Promise.resolve(null);
+        }
+        if (this.pendingCount >= this.MAX_QUEUE_SIZE) {
+            console.warn('[Finnhub] Queue saturated, dropping request to protect latency');
+            return Promise.resolve(null);
+        }
+        this.pendingCount++;
+
         // Chain onto the queue so concurrent callers are serialized
         const next = this.queuePromise.then(async () => {
+            if (Date.now() < this.throttledUntil) {
+                return null;
+            }
             const now = Date.now();
             const wait = this.lastCallAt + this.MIN_INTERVAL_MS - now;
             if (wait > 0) await new Promise(r => setTimeout(r, wait));
             this.lastCallAt = Date.now();
             return fn();
+        }).finally(() => {
+            this.pendingCount = Math.max(0, this.pendingCount - 1);
         });
         // Update the shared queue tail (suppress unhandled rejection on tail)
         this.queuePromise = next.then(() => { }, () => { });
@@ -100,6 +116,9 @@ class FinnhubClient {
             console.warn('[Finnhub] API Key is missing');
             return null;
         }
+        if (Date.now() < this.throttledUntil) {
+            return null;
+        }
 
         return this.enqueue(async () => {
             const start = Date.now();
@@ -108,16 +127,15 @@ class FinnhubClient {
             Object.entries(params).forEach(([key, value]) => url.searchParams.append(key, value));
 
             try {
-                const response = await fetch(url.toString());
+                const response = await fetchWithTimeout(url.toString(), {}, { timeoutMs: 8000, retries: 0 });
                 if (response.status === 429) {
-                    // On 429 pause the queue for 60s
-                    this.lastCallAt = Date.now() + 60_000;
-                    console.error('[Finnhub] 🛑 Rate limit hit (429). Pausing queue 60s.');
+                    // Fail fast for 60s instead of stalling queued callers
+                    this.throttledUntil = Date.now() + 60_000;
+                    console.error('[Finnhub] 🛑 Rate limit hit (429). Cooling down 60s.');
                     return null;
                 }
                 if (response.status === 403) {
                     // On 403 just return null, API Key lacks permissions for this endpoint.
-                    // DO NOT pause the queue, otherwise basic metrics get blocked for 60s
                     console.error(`[Finnhub] 🛑 Forbidden (403) on ${endpoint}. API Key lacks permissions.`);
                     return null;
                 }
@@ -161,11 +179,18 @@ class FinnhubClient {
         }
 
         const data = await this.rateLimitedFetch('/stock/metric', { symbol, metric: 'all' });
-        this.financialsCache.set(symbol, {
-            data,
-            expiry: Date.now() + this.CACHE_TTL
-        });
-        return data;
+        if (data && data.metric) {
+            if (this.financialsCache.size >= this.MAX_CACHE_ENTRIES && !this.financialsCache.has(symbol)) {
+                const oldestKey = this.financialsCache.keys().next().value;
+                if (oldestKey) this.financialsCache.delete(oldestKey);
+            }
+            this.financialsCache.set(symbol, {
+                data,
+                expiry: Date.now() + this.CACHE_TTL
+            });
+            return data;
+        }
+        return null;
     }
 
     async getQuote(symbol: string): Promise<{ c: number; d: number; dp: number } | null> {

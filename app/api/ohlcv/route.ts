@@ -15,7 +15,16 @@ const yahooFinance = new YahooFinance();
 // in sync with the live-merged data used by /api/conviction's confluence
 // matrix instead of silently lagging behind it for up to 15 minutes.
 const OHLCV_CACHE_TTL = 15 * 60 * 1000;
+const MAX_OHLCV_CACHE = 200;
 const ohlcvCache = new Map<string, { bars: any[]; companyName: string; timestamp: number }>();
+
+function setOhlcvCache(key: string, entry: { bars: any[]; companyName: string; timestamp: number }) {
+    if (ohlcvCache.size >= MAX_OHLCV_CACHE && !ohlcvCache.has(key)) {
+        const oldestKey = ohlcvCache.keys().next().value;
+        if (oldestKey) ohlcvCache.delete(oldestKey);
+    }
+    ohlcvCache.set(key, entry);
+}
 
 // Merge the latest live/extended-hours quote into the last bar of a daily
 // series before indicators are calculated, mirroring the hybrid-merge logic
@@ -155,13 +164,13 @@ export async function GET(request: Request) {
                     // 4H aggregation if needed
                     if (interval === '4h' && data.length > 0) {
                         const bars4h = aggregate4H(data);
-                        ohlcvCache.set(cacheKey, { bars: bars4h, companyName, timestamp: Date.now() });
+                        setOhlcvCache(cacheKey, { bars: bars4h, companyName, timestamp: Date.now() });
                         return NextResponse.json({ data: bars4h, companyName }, {
                             headers: { 'Cache-Control': 'public, s-maxage=900, stale-while-revalidate=60' }
                         });
                     }
 
-                    ohlcvCache.set(cacheKey, { bars: data, companyName, timestamp: Date.now() });
+                    setOhlcvCache(cacheKey, { bars: data, companyName, timestamp: Date.now() });
                     const liveBars = await mergeLivePrice(ticker, data);
                     const indicators = calculateIndicators(liveBars);
                     return NextResponse.json({ data: indicators, companyName }, {
@@ -199,7 +208,7 @@ export async function GET(request: Request) {
 
         // Calculate period1
         const now = new Date();
-        let period1 = new Date();
+        const period1 = new Date();
         switch (range) {
             case '5d': period1.setDate(now.getDate() - 5); break;
             case '1mo': period1.setMonth(now.getMonth() - 1); break;
@@ -235,7 +244,7 @@ export async function GET(request: Request) {
         const companyName = result.meta?.longName || result.meta?.shortName || ticker;
 
         // Calculate indicators (live price merged in first — see mergeLivePrice)
-        ohlcvCache.set(cacheKey, { bars: data, companyName, timestamp: Date.now() });
+        setOhlcvCache(cacheKey, { bars: data, companyName, timestamp: Date.now() });
         const liveBars = await mergeLivePrice(ticker, data);
         const indicators = calculateIndicators(liveBars);
         return NextResponse.json({ data: indicators, companyName }, {

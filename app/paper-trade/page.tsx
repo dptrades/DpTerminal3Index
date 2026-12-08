@@ -28,9 +28,13 @@ export default function PaperTradePage() {
     const fetchData = useCallback(async () => {
         try {
             const res = await fetch('/api/paper-trade');
+            if (res.status === 401) {
+                setError('Sign in required to view/execute Alpaca paper trades.');
+                return;
+            }
             const d = await res.json();
-            if (d.error) setError(d.error);
-            else setData(d);
+            if (!res.ok || d.error) setError(d.error || `Request failed (${res.status})`);
+            else { setError(null); setData(d); }
         } catch (err: any) { setError(err.message); }
         finally { setLoading(false); }
     }, []);
@@ -41,21 +45,30 @@ export default function PaperTradePage() {
         setRunning(true); setError(null);
         try {
             const res = await fetch('/api/paper-trade', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            if (res.status === 401) {
+                setError('Sign in required to view/execute Alpaca paper trades.');
+                return;
+            }
             const d = await res.json();
-            if (d.error) setError(d.error);
-            else { setData({ ...data, state: d.state }); fetchData(); }
+            if (!res.ok || d.error) setError(d.error || `Request failed (${res.status})`);
+            else { setData((prev: any) => ({ ...prev, state: d.state })); fetchData(); }
         } catch (err: any) { setError(err.message); }
         finally { setRunning(false); }
-    }, [data, fetchData]);
+    }, [fetchData]);
 
     const resetTrade = useCallback(async () => {
         if (!confirm('Reset Alpaca paper trading? This clears local tracking only — Alpaca positions remain.')) return;
         try {
             const res = await fetch('/api/paper-trade', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"action":"reset"}' });
+            if (res.status === 401) {
+                setError('Sign in required to view/execute Alpaca paper trades.');
+                return;
+            }
             const d = await res.json();
-            setData({ ...data, state: d.state }); fetchData();
+            if (!res.ok || d.error) setError(d.error || `Reset failed (${res.status})`);
+            else { setData((prev: any) => ({ ...prev, state: d.state })); fetchData(); }
         } catch (err: any) { setError(err.message); }
-    }, [data, fetchData]);
+    }, [fetchData]);
 
     if (loading) return <div className="min-h-screen bg-[#0d0d1a] flex items-center justify-center"><Loader2 size={32} className="text-green-400 animate-spin" /></div>;
 
@@ -144,6 +157,7 @@ export default function PaperTradePage() {
                     {s.positions.length > 0 && (
                         <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
                             <h3 className="text-sm font-medium text-gray-400 mb-3">Tracked Positions ({s.positions.length})</h3>
+                            <div className="overflow-x-auto">
                             <table className="w-full text-xs">
                                 <thead><tr className="text-gray-500 border-b border-gray-800">
                                     <th className="text-left py-2 px-2">Symbol</th><th className="text-left py-2 px-2">Source</th>
@@ -175,19 +189,22 @@ export default function PaperTradePage() {
                                     })}
                                 </tbody>
                             </table>
+                            </div>
                         </div>
                     )}
 
                     {/* Equity curve */}
-                    {s.dailyLog.length > 1 && (
+                    {s.dailyLog.length > 1 && (() => {
+                        const equities = s.dailyLog.map((x: any) => x.equity);
+                        const min = Math.min(...equities);
+                        const max = Math.max(...equities);
+                        const range = max - min || 1;
+                        return (
                         <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
                             <h3 className="text-sm font-medium text-gray-400 mb-3 flex items-center gap-2"><TrendingUp size={16} className="text-green-400" /> Equity Curve (Alpaca)</h3>
                             <div className="flex items-end gap-1 h-32">
                                 {s.dailyLog.map((d: any, i: number) => {
-                                    const min = Math.min(...s.dailyLog.map((x: any) => x.equity));
-                                    const max = Math.max(...s.dailyLog.map((x: any) => x.equity));
-                                    const range = max - min || 1;
-                                    const h = ((d.equity - min) / range) * 100 + 10;
+                                    const h = Math.min(100, Math.max(5, ((d.equity - min) / range) * 90 + 10));
                                     const color = d.equity >= s.account.initialBalance ? '#22c55e' : '#ef4444';
                                     return <div key={i} className="flex-1 rounded-t" style={{ height: `${h}%`, backgroundColor: color, opacity: 0.7 }} title={`${d.date}: $${d.equity.toFixed(0)}`} />;
                                 })}
@@ -197,7 +214,8 @@ export default function PaperTradePage() {
                                 <span>{s.dailyLog[s.dailyLog.length - 1]?.date}</span>
                             </div>
                         </div>
-                    )}
+                        );
+                    })()}
                 </>)}
 
                 {/* ALPACA LIVE */}
@@ -214,6 +232,7 @@ export default function PaperTradePage() {
                     <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
                         <h3 className="text-sm font-medium text-gray-400 mb-3">Alpaca Live Positions ({positions.length})</h3>
                         {positions.length === 0 ? <div className="text-center text-gray-600 py-8">No positions on Alpaca</div> : (
+                            <div className="overflow-x-auto">
                             <table className="w-full text-xs">
                                 <thead><tr className="text-gray-500 border-b border-gray-800">
                                     <th className="text-left py-2 px-2">Symbol</th><th className="text-right py-2 px-2">Qty</th>
@@ -235,13 +254,14 @@ export default function PaperTradePage() {
                                     ))}
                                 </tbody>
                             </table>
+                            </div>
                         )}
                     </div>
 
                     <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
                         <h3 className="text-sm font-medium text-gray-400 mb-3">Recent Alpaca Orders ({orders.length})</h3>
                         {orders.length === 0 ? <div className="text-center text-gray-600 py-8">No recent orders</div> : (
-                            <div className="max-h-96 overflow-y-auto">
+                            <div className="overflow-x-auto max-h-96 overflow-y-auto">
                                 <table className="w-full text-xs">
                                     <thead className="sticky top-0 bg-[#111128]"><tr className="text-gray-500 border-b border-gray-800">
                                         <th className="text-left py-2 px-2">Symbol</th><th className="text-left py-2 px-2">Side</th>
@@ -317,6 +337,7 @@ export default function PaperTradePage() {
                         <div className="text-sm text-gray-400">Today&#39;s signals ({s.signals.filter((sig: any) => sig.date === s.lastRunDate).length})</div>
                         {s.signals.filter((sig: any) => sig.date === s.lastRunDate).length === 0 ?
                             <div className="bg-[#111128] border border-gray-800 rounded-lg p-12 text-center text-gray-600">No signals today. Run the system to scan.</div> : (
+                            <div className="overflow-x-auto">
                             <table className="w-full text-xs">
                                 <thead><tr className="text-gray-500 border-b border-gray-800">
                                     <th className="text-left py-2 px-2">Symbol</th><th className="text-left py-2 px-2">Source</th>
@@ -338,6 +359,7 @@ export default function PaperTradePage() {
                                     ))}
                                 </tbody>
                             </table>
+                            </div>
                         )}
                     </div>
                 )}

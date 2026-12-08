@@ -8,8 +8,14 @@ import { runSmartScan, DiscoveredStock } from './smart-scanner';
 import { getSectorMap, SCANNER_WATCHLIST, CONVICTION_SCORE_THRESHOLD, MAX_STOCKS_PER_SECTOR, MIN_TECHNICAL_SCORE, MIN_ANALYST_SCORE } from './constants';
 import { generateOptionSignal } from './options';
 import { logger } from './logger';
-import { isCacheStaleBy930AM } from './refresh-utils';
+import { isCacheStaleBy930AM, isCacheStaleOffHours } from './refresh-utils';
 import { saveToBlob, getFromBlob } from './blob-storage';
+import {
+    applyEarningsRiskAdjustment,
+    applySectorDiversityCap,
+    computeTopPicksCompositeScore,
+    passesTopPicksQualityGate,
+} from './top-picks-scoring';
 
 export const RELATIVE_CONVICTION_CACHE_PATH = 'data/conviction_cache.json';
 export const RELATIVE_ALPHA_CACHE_PATH = 'data/alpha_hunter_cache.json';
@@ -23,17 +29,7 @@ export type { ConvictionStock } from '../types/stock';
 // Enable dynamic discovery - expand search beyond mega caps
 const ENABLE_SMART_DISCOVERY = true;
 
-// STRICT Mega Cap Watchlist for "Top Picks" Widget (The "Magnificent 7" + Global Titans)
-const MEGA_CAP_WATCHLIST = Array.from(new Set([
-    'AAPL', 'MSFT', 'NVDA', 'GOOGL', 'AMZN', 'META', 'TSLA', // Mag 7
-    'AVGO', 'LLY', 'UNH', 'V', 'JPM', 'XOM', 'WMT', 'MA',    // Top Non-Tech
-    'JNJ', 'PG', 'HD', 'COST', 'ABBV', 'MRK', 'KO', 'PEP',   // Top Consumer/Pharma
-    'BAC', 'CSCO', 'AMD', 'NFLX', 'CRM', 'ADBE', 'DIS',      // Top Tech/Media
-    'MCD', 'TMO', 'ABT', 'LIN', 'ACN', 'DHR', 'TXN', 'QCOM', // Industrial/Tech
-    'PM', 'CAT', 'IBM', 'GE', 'UBER', 'ISRG', 'INTU' // Key Leaders
-]));
-
-// High Mega Cap & Large Cap Stocks - Explicitly includes Top 50 + Sector Leaders
+// High Mega Cap & Large Cap Stocks - Explicitly includes S&P 500 & Nasdaq 100 Leaders
 const CONVICTION_WATCHLIST = Array.from(new Set([
     // --- TOP 50 MEGACAPS (Global Leaders) ---
     'AAPL', 'MSFT', 'NVDA', 'GOOGL', 'AMZN', 'META', 'TSLA', 'AVGO', 'LLY', 'UNH',
@@ -48,12 +44,12 @@ const CONVICTION_WATCHLIST = Array.from(new Set([
 
     // --- ADDITIONAL SOFTWARE & CLOUD ---
     'ORCL', 'UBER', 'ABNB', 'PANW', 'SNOW', 'PLTR', 'CRWD', 'WDAY', 'ADSK', 'SNPS', 'CDNS',
-    'FTNT', 'ZS', 'DDOG', 'NET', 'TEAM', 'HUBS', 'MDB', 'SQ', 'SHOP', 'TTD', 'RBLX', 'ZM', 'DOCU', 'OKTA', 'TWLO',
+    'FTNT', 'ZS', 'DDOG', 'NET', 'TEAM', 'HUBS', 'MDB', 'XYZ', 'SHOP', 'TTD', 'RBLX', 'ZM', 'DOCU', 'OKTA', 'TWLO',
 
     // --- ADDITIONAL FINANCE & PAYMENTS ---
     'WFC', 'C', 'GS', 'BLK', 'AXP', 'SPGI', 'MCO', 'PGR', 'CB', 'MMC', 'AON', 'ICE', 'CME',
-    'SCHW', 'KKR', 'APO', 'USB', 'PNC', 'TFC', 'BK', 'STT', 'COF', 'DFS', 'HIG', 'ALL', 'TRV', 'AIG', 'MET', 'PRU',
-    'PYPL', 'HOOD', 'SOFI', 'COIN', 'AFRM', 'UPST',
+    'SCHW', 'KKR', 'APO', 'USB', 'PNC', 'TFC', 'BK', 'STT', 'COF', 'HIG', 'ALL', 'TRV', 'AIG', 'MET', 'PRU',
+    'PYPL', 'HOOD', 'SOFI', 'COIN', 'AFRM',
 
     // --- ADDITIONAL HEALTHCARE & PHARMA ---
     'ISRG', 'SYK', 'ELV', 'CVS', 'CI', 'GILD', 'REGN', 'BMY', 'ZTS', 'BSX', 'BDX', 'HUM', 'MCK', 'COR', 'HCA', 'DXCM',
@@ -61,58 +57,155 @@ const CONVICTION_WATCHLIST = Array.from(new Set([
 
     // --- ADDITIONAL CONSUMER DISCRETIONARY & RETAIL ---
     'TGT', 'LOW', 'TJX', 'BKNG', 'MAR', 'HLT', 'CMG', 'YUM', 'DRI', 'DPZ',
-    'LULU', 'ORLY', 'AZO', 'ROST', 'FAST', 'TSCO', 'ULTA', 'BBY', 'DG', 'DLTR', 'KSS', 'M', 'JWN', 'GPS', 'AEO', 'ANF',
-    'CROX', 'DECK', 'ONON', 'SKX', 'WSM', 'RH', 'W', 'ETSY', 'EBAY', 'CHWY',
+    'LULU', 'ORLY', 'AZO', 'ROST', 'FAST', 'TSCO', 'ULTA', 'BBY', 'DG', 'DLTR', 'GAP', 'AEO', 'ANF',
+    'CROX', 'DECK', 'ONON', 'WSM', 'EBAY',
 
     // --- ADDITIONAL CONSUMER STAPLES ---
     'EL', 'CL', 'KMB', 'GIS', 'K', 'HSY', 'MDLZ', 'MNST', 'STZ', 'BF-B', 'ADM', 'SYY',
-    'KR', 'ACI', 'BJ', 'WBA',
+    'KR', 'ACI', 'BJ',
 
     // --- ADDITIONAL COMMUNICATION & MEDIA ---
-    'CMCSA', 'TMUS', 'VZ', 'CHTR', 'WBD', 'PARA', 'LYV', 'SIRI', 'FOXA', 'OMC', 'IPG', 'TTWO', 'EA',
+    'CMCSA', 'TMUS', 'VZ', 'CHTR', 'WBD', 'LYV', 'FOXA', 'OMC', 'IPG', 'TTWO', 'EA',
 
     // --- ADDITIONAL ENERGY & UTILITIES ---
-    'COP', 'SLB', 'EOG', 'PXD', 'MPC', 'PSX', 'VLO', 'OXY', 'HES', 'DVN', 'FANG', 'HAL', 'BKR', 'KMI', 'WMB',
+    'COP', 'SLB', 'EOG', 'MPC', 'PSX', 'VLO', 'OXY', 'DVN', 'FANG', 'HAL', 'BKR', 'KMI', 'WMB',
     'NEE', 'DUK', 'SO', 'D', 'AEP', 'SRE', 'EXC', 'XEL', 'ED', 'PEG', 'WEC', 'ES', 'ETR', 'FE', 'PPL',
 
     // --- ADDITIONAL INDUSTRIAL & AEROSPACE ---
     'DE', 'LMT', 'RTX', 'BA', 'GD', 'NOC', 'LHX', 'TXT', 'HWM', 'TDG',
-    'MMM', 'ETN', 'ITW', 'PH', 'EMR', 'CMI', 'PCAR', 'ROK', 'AME', 'DOV', 'SWK', 'GWW', 'FAST', 'URI', 'XYL',
+    'MMM', 'ETN', 'ITW', 'PH', 'EMR', 'CMI', 'PCAR', 'ROK', 'AME', 'DOV', 'SWK', 'GWW', 'URI', 'XYL',
 
     // --- ADDITIONAL MATERIALS & REAL ESTATE ---
-    'LIN', 'SHW', 'APD', 'ECL', 'FCX', 'NEM', 'SCCO', 'NUE', 'STLD', 'CLF', 'X', 'AA', 'MOS', 'CF', 'CTVA', 'FMC', 'ALB',
+    'LIN', 'SHW', 'APD', 'ECL', 'FCX', 'NEM', 'SCCO', 'NUE', 'STLD', 'CLF', 'AA', 'MOS', 'CF', 'CTVA', 'FMC', 'ALB',
     'PLD', 'AMT', 'CCI', 'EQIX', 'DLR', 'PSA', 'O', 'SPG', 'VICI', 'WELL', 'AVB', 'EQR', 'INVH', 'MAA', 'ESS', 'CPT',
-
-    // --- INDICES (Context) ---
-    'SPY', 'QQQ', 'DIA', 'IWM'
 ]));
 
 
-// Alpha Hunter Watchlist - Broader Market Coverage (including growth, momentum, and speculative plays)
+const NON_EQUITY_EXCLUSIONS = new Set([
+    'SPY', 'QQQ', 'IWM', 'DIA',
+    'XLK', 'XLF', 'XLE', 'XLY', 'XLP', 'XLV', 'XLI', 'XLC', 'XLB', 'XLRE', 'XLU',
+    'GLD', 'SLV', 'GDX', 'GDXJ',
+    'PXD', 'HES', 'PARA', 'WBA', 'DFS', 'JWN', 'X',
+]);
+
+// Alpha Hunter Watchlist - Tradeable equities across sectors + high-beta growth leaders
 const ALPHA_HUNTER_WATCHLIST = Array.from(new Set([
-    ...SCANNER_WATCHLIST,
-    // Core holdings + Specific growth names not in scanner
+    ...SCANNER_WATCHLIST.filter(sym => !sym.includes('=') && !sym.startsWith('^') && !NON_EQUITY_EXCLUSIONS.has(sym)),
+    // Core holdings + Specific high-beta growth names
     'NVDA', 'MSFT', 'META', 'AMZN', 'GOOGL', 'TSLA', 'AAPL', 'AMD',
     'MU', 'CIEN', 'LUV', 'STX', 'CDE', 'AA', 'AU', 'CRWD', 'HWM', 'NGD',
     'JPM', 'V', 'LLY', 'UNH', 'XOM', 'CAT', 'PLTR',
-    'HOOD', 'SOFI', 'RIVN', 'LCID', 'GME'
+    'HOOD', 'SOFI', 'RIVN', 'LCID', 'GME', 'XYZ',
 ]));
 
 
 // Separate caches for each scan mode
 // Separate caches for each scan mode
+// Fix: was a hard 300, which silently dropped the last ~20 Top Picks symbols. Keep above the watchlist size.
+const MAX_SYMBOLS_PER_SCAN = 350;
 const CACHE_TTL = 15 * 60 * 1000; // 15 minutes (Standard Auto-Refresh)
 
 declare global {
-    var _megaCapCacheV9: { data: ConvictionStock[], rawData: ConvictionStock[], timestamp: number } | null;
-    var _alphaHunterCacheV8: { data: ConvictionStock[], rawData: ConvictionStock[], timestamp: number } | null;
+    var _megaCapCacheV9: { data: ConvictionStock[], rawData: ConvictionStock[], timestamp: number, vix?: number, vixRegime?: string } | null;
+    var _alphaHunterCacheV8: { data: ConvictionStock[], rawData: ConvictionStock[], timestamp: number, vix?: number, vixRegime?: string } | null;
 }
 
 // Initialize global cache if not exists
 if (!global._megaCapCacheV9) global._megaCapCacheV9 = null;
 if (!global._alphaHunterCacheV8) global._alphaHunterCacheV8 = null;
 
+export interface VixRegimeWeights {
+    W_TECH: number;
+    W_FUND: number;
+    W_ANALYST: number;
+    W_SOCIAL: number;
+    W_DISCOVERY: number;
+    regimeName: string;
+}
+
+export function getVixRegimeWeights(vix: number, isAlphaHunter = false): VixRegimeWeights {
+    let W_TECH = 0.30;
+    let W_FUND = 0.25;
+    let W_ANALYST = 0.25;
+    let W_SOCIAL = 0.20; // Sentiment
+    let regimeName = 'Normal';
+
+    if (vix < 15) {
+        // Low Vol
+        W_TECH = 0.25;
+        W_FUND = 0.30;
+        W_ANALYST = 0.25;
+        W_SOCIAL = 0.20;
+        regimeName = 'Low Vol';
+    } else if (vix >= 15 && vix <= 25) {
+        // Normal
+        W_TECH = 0.30;
+        W_FUND = 0.25;
+        W_ANALYST = 0.25;
+        W_SOCIAL = 0.20;
+        regimeName = 'Normal';
+    } else if (vix > 25 && vix <= 35) {
+        // High Vol
+        W_TECH = 0.40;
+        W_FUND = 0.20;
+        W_ANALYST = 0.20;
+        W_SOCIAL = 0.20;
+        regimeName = 'High Vol';
+    } else {
+        // Crisis (> 35)
+        W_TECH = 0.45;
+        W_FUND = 0.15;
+        W_ANALYST = 0.15;
+        W_SOCIAL = 0.25;
+        regimeName = 'Crisis';
+    }
+
+    if (isAlphaHunter) {
+        // Keep the 4 base weights normalized to 1.0 and apply Smart Discovery as an additive bonus (up to +15 pts)
+        return {
+            W_TECH,
+            W_FUND,
+            W_ANALYST,
+            W_SOCIAL,
+            W_DISCOVERY: 0.15,
+            regimeName
+        };
+    } else {
+        return {
+            W_TECH,
+            W_FUND,
+            W_ANALYST,
+            W_SOCIAL,
+            W_DISCOVERY: 0,
+            regimeName
+        };
+    }
+}
+
 let isScanning = false;
+const REFRESH_COOLDOWN_MS = 2 * 60 * 1000; // 2-minute cooldown for manual ?refresh=true
+
+interface ScanCacheResult {
+    data: ConvictionStock[];
+    rawData: ConvictionStock[];
+}
+
+let inFlightConvictionScan: Promise<ScanCacheResult> | null = null;
+let inFlightAlphaScan: Promise<ScanCacheResult> | null = null;
+
+export function getConvictionCacheMeta(): { timestamp: number | null; vixRegime?: string } {
+    return {
+        timestamp: global._megaCapCacheV9?.timestamp ?? null,
+        vixRegime: global._megaCapCacheV9?.vixRegime,
+    };
+}
+
+export function getAlphaHunterCacheMeta(): { timestamp: number | null; vixRegime?: string } {
+    return {
+        timestamp: global._alphaHunterCacheV8?.timestamp ?? null,
+        vixRegime: global._alphaHunterCacheV8?.vixRegime,
+    };
+}
 
 /**
  * Calculates average volume and last-bar volume difference vs 1y average.
@@ -137,50 +230,84 @@ function calcVolStats(data: any[]): { avg: number; diff: number } {
 export async function scanConviction(forceRefresh = false, returnAll = false): Promise<ConvictionStock[]> {
     const marketSession = publicClient.getMarketSession();
 
-    // Load from Vercel Blob / Local Storage on cold start
-    if (!global._megaCapCacheV9 && !forceRefresh) {
-        global._megaCapCacheV9 = await getFromBlob<{ data: ConvictionStock[], rawData: ConvictionStock[], timestamp: number } | null>(
+    // Hydrate from Vercel Blob / Local Storage on cold start (always check before cooldown/off-hours gates)
+    if (!global._megaCapCacheV9) {
+        global._megaCapCacheV9 = await getFromBlob<{ data: ConvictionStock[], rawData: ConvictionStock[], timestamp: number, vix?: number, vixRegime?: string } | null>(
             RELATIVE_CONVICTION_CACHE_PATH,
             null
         );
     }
 
-    // Logic: If market is OFF, only scan if cache is empty (one-time baseline fetch).
-    // Otherwise, always serve cache during OFF hours to prevent redundant load.
-    if (marketSession === 'OFF' && global._megaCapCacheV9 && !forceRefresh) {
-        logger.log("🌙 Market is CLOSED. Serving preserved Top Picks cache.");
-        return returnAll ? global._megaCapCacheV9.rawData : global._megaCapCacheV9.data;
+    const cached = global._megaCapCacheV9;
+    const withinCooldown = Boolean(cached && Date.now() - cached.timestamp < REFRESH_COOLDOWN_MS);
+    const effectiveForceRefresh = forceRefresh && !withinCooldown;
+
+    if (forceRefresh && withinCooldown && cached) {
+        console.log("⚡ [Top Picks] Manual refresh within 2m cooldown — serving cached data");
+        return returnAll ? cached.rawData : cached.data;
     }
 
-    // Return cached data if valid and not force-refresh
-    if (!forceRefresh && global._megaCapCacheV9 && (Date.now() - global._megaCapCacheV9.timestamp < CACHE_TTL)) {
-        const isStale = isCacheStaleBy930AM(global._megaCapCacheV9.timestamp);
+    // Off-hours rule: serve cached snapshot ONLY if it is already newer than the last market close
+    if (marketSession === 'OFF' && cached && !effectiveForceRefresh && !isCacheStaleOffHours(cached.timestamp)) {
+        logger.log("🌙 Market is CLOSED. Serving post-close Top Picks cache.");
+        return returnAll ? cached.rawData : cached.data;
+    }
+
+    // Active-hours TTL rule: return cached data if within 15m and not before today's 9:30 AM ET open
+    if (!effectiveForceRefresh && cached && (Date.now() - cached.timestamp < CACHE_TTL)) {
+        const isStale = isCacheStaleBy930AM(cached.timestamp);
         if (!isStale) {
             console.log("⚡ Returning cached mega-cap conviction data");
-            return returnAll ? global._megaCapCacheV9.rawData : global._megaCapCacheV9.data;
+            return returnAll ? cached.rawData : cached.data;
         }
     }
 
-    // Clear old cache to force immediate update for user
-    if (forceRefresh) global._megaCapCacheV9 = null;
+    if (inFlightConvictionScan) {
+        console.log("⏳ [Top Picks] Joining in-flight conviction scan");
+        const shared = await inFlightConvictionScan;
+        return returnAll ? shared.rawData : shared.data;
+    }
 
-    isScanning = true;
-    const results: ConvictionStock[] = [];
+    // Clear in-memory cache only when an unthrottled forceRefresh actually begins
+    if (effectiveForceRefresh) global._megaCapCacheV9 = null;
 
-    // Updated score weightings (now includes discovery bonus)
-    // Top Picks weights (Rebalanced to sum to 1.0 since discovery is disabled)
-    const W_TECH = 0.30;
-    const W_FUND = 0.25;
-    const W_ANALYST = 0.25;
-    const W_SOCIAL = 0.20;
-    const W_DISCOVERY = 0;
+    const scanPromise = (async (): Promise<ScanCacheResult> => {
+        isScanning = true;
+        try {
+            const results: ConvictionStock[] = [];
+
+    // Fetch VIX level to determine weights dynamically
+    let vix = 18; // fallback
+    try {
+        const vixQuote = await yahooFinance.quote('^VIX').catch(() => null);
+        if (vixQuote && vixQuote.regularMarketPrice != null) {
+            vix = vixQuote.regularMarketPrice;
+        }
+    } catch (e) {
+        console.error('[VIX Regime Detector] Failed to fetch VIX from Yahoo, using default 18:', e);
+    }
+    const weights = getVixRegimeWeights(vix, false);
+    console.log(`[VIX Regime Detector] Top Picks VIX: ${vix.toFixed(2)} -> Regime: ${weights.regimeName}`);
+    console.log(`[VIX Regime Detector] Selected weights: Tech=${weights.W_TECH.toFixed(2)}, Fund=${weights.W_FUND.toFixed(2)}, Analyst=${weights.W_ANALYST.toFixed(2)}, Sentiment=${weights.W_SOCIAL.toFixed(2)}`);
+
+    const { W_TECH, W_FUND, W_ANALYST, W_SOCIAL, W_DISCOVERY } = weights;
 
     console.log("🚀 Starting Mega-Cap Conviction Scan (Top Picks)...");
     console.log("🔑 Public.com API Status:", publicClient.isConfigured() ? "Configured (Live) ✅" : "Missing (Estimated) ⚠️");
 
     // Build symbol list - strictly use all tracked sector companies
     let symbolsToScan: string[] = [...CONVICTION_WATCHLIST];
-    let discoveryMap = new Map<string, DiscoveredStock>();
+    const discoveryMap = new Map<string, DiscoveredStock>();
+
+    interface OptionPassContext {
+        latest: any;
+        atr: number;
+        rsi: number;
+        trendLower: 'bullish' | 'bearish' | 'neutral';
+        allTimeframes: any[];
+        cleanData: any[];
+    }
+    const optionContextMap = new Map<string, OptionPassContext>();
 
     // TOP PICKS: Strictly S&P 500 & Nasdaq top companies
     // We disable smart discovery here to maintain institutional-grade focus
@@ -219,7 +346,7 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
     }
 
     // Limit total symbols to prevent timeout (Raised limit for Sectors + Picks coverage)
-    symbolsToScan = symbolsToScan.slice(0, 300);
+    symbolsToScan = symbolsToScan.slice(0, MAX_SYMBOLS_PER_SCAN);
     console.log(`📊 [Scanner] Total symbols to scan: ${symbolsToScan.length}`);
     if (symbolsToScan.length === 0) {
         console.error("❌ [Scanner] No symbols in watchlist!");
@@ -236,7 +363,7 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
                 // 1. Fetch Data (Optimized: Alpaca first, Yahoo fallback)
                 console.log(`[Conviction] Fetching data for ${symbol}...`);
                 const [quote, socialNews] = await Promise.all([
-                    (yahooFinance.quoteSummary(symbol, { modules: ['financialData', 'defaultKeyStatistics', 'recommendationTrend', 'price', 'assetProfile', 'earningsTrend'] }) as Promise<any>).catch(e => { console.error(`[Yahoo] Quote Error ${symbol}:`, e.message); return null; }),
+                    (yahooFinance.quoteSummary(symbol, { modules: ['financialData', 'defaultKeyStatistics', 'recommendationTrend', 'price', 'assetProfile', 'earningsTrend', 'earningsHistory'] }) as Promise<any>).catch(e => { console.error(`[Yahoo] Quote Error ${symbol}:`, e.message); return null; }),
                     // Audit fix #4: despite the 'social' type arg, getNewsData() returns
                     // news-headline sentiment (Yahoo + Finnhub NLP bias), not real
                     // Reddit/Twitter/StockTwits data — see lib/news.ts. Labeled
@@ -245,9 +372,9 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
                 ]);
 
                 // Fetch chart data efficiently: Alpaca primary, Yahoo fallback
-                let alpacaBars = await fetchAlpacaBars(symbol, '1Day', 253).catch(() => null);
-                let alpaca1hBars = await fetchAlpacaBars(symbol, '1Hour', 100).catch(() => null);
-                let alpaca1wBars = await fetchAlpacaBars(symbol, '1Week', 52).catch(() => null);
+                const alpacaBars = await fetchAlpacaBars(symbol, '1Day', 253).catch(() => null);
+                const alpaca1hBars = await fetchAlpacaBars(symbol, '1Hour', 100).catch(() => null);
+                const alpaca1wBars = await fetchAlpacaBars(symbol, '1Week', 52).catch(() => null);
                 let yahooChart = null;
 
                 if (!alpacaBars || alpacaBars.length <= 50) {
@@ -412,21 +539,13 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
                     else { analystScore = 50; ratingText = "Hold"; }
                 }
                 const targetPrice = financialData.targetMeanPrice || 0;
+                const yahooPriceCheck = typeof financialData.currentPrice === 'number'
+                    ? financialData.currentPrice
+                    : (financialData.currentPrice?.raw || 0);
                 // Use Alpaca price if we have it, else valid Yahoo price, else latest close
-                const finalPrice = usingAlpaca ? currentPrice : (financialData.currentPrice?.raw || currentPrice);
+                const finalPrice = usingAlpaca ? currentPrice : (yahooPriceCheck || currentPrice);
 
-                // Audit fix #8: cross-vendor price sanity check. `currentPrice` comes
-                // from Public.com (or an Alpaca bar close as fallback); Yahoo's
-                // financialData.currentPrice is an independent second snapshot. Neither
-                // vendor is checked against the other anywhere else in this pipeline, so
-                // a stale cache entry, a wrong symbol mapping, or an unadjusted stock
-                // split on one side could silently feed a bad price straight into the
-                // score and into suggestedOption's strike math. Large disagreement
-                // (>10%) is treated as a data error and the symbol is skipped; moderate
-                // disagreement (2-10%, plausible from quote-timing/after-hours staleness
-                // alone) is allowed through but flagged via _priceVerified so consumers
-                // know not to fully trust the price.
-                const yahooPriceCheck = financialData.currentPrice?.raw || 0;
+                // Audit fix #8: cross-vendor price sanity check.
                 let priceDisagreementPct: number | undefined;
                 let priceVerified = true;
                 if (currentPrice > 0 && yahooPriceCheck > 0) {
@@ -439,17 +558,18 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
                 }
 
                 // Upside potential
-                if (targetPrice > finalPrice) {
+                if (finalPrice > 0 && targetPrice > finalPrice) {
                     const upside = ((targetPrice - finalPrice) / finalPrice) * 100;
                     if (upside > 10) analystScore += 10;
                 }
 
-                // EPS surprise / earnings momentum
+                // EPS surprise / earnings momentum (historical quarters from earningsHistory)
                 let epsSurpriseCount = 0;
-                const earningsTrendData = (quote as any)?.earningsTrend?.trend || [];
-                for (const et of earningsTrendData.slice(0, 2)) {
-                    const actual = et?.actual?.raw ?? et?.actual;
-                    const estimate = et?.estimate?.raw ?? et?.estimate;
+                const earningsHistoryData = (quote as any)?.earningsHistory?.history || [];
+                const recentQuarters = [...earningsHistoryData].slice(-2);
+                for (const q of recentQuarters) {
+                    const actual = q?.epsActual?.raw ?? q?.epsActual;
+                    const estimate = q?.epsEstimate?.raw ?? q?.epsEstimate;
                     if (actual != null && estimate != null && Number(actual) > Number(estimate)) {
                         epsSurpriseCount++;
                     }
@@ -466,53 +586,72 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
                 const discoveryScore = discovery ? discovery.strength : 0;
                 const discoverySource = discovery ? discovery.source : null;
 
-                // 7. TOTAL SCORE (with discovery bonus)
-                const finalScore = (
-                    (techScore * W_TECH) +
-                    (fundScore * W_FUND) +
-                    (analystScore * W_ANALYST) +
-                    (socialScore * W_SOCIAL) +
-                    (discoveryScore * W_DISCOVERY)
-                );
+                // Save lightweight context for Pass 2 option scanning (only top qualifying candidates)
+                const atr = latest.atr14 || (latest.close * 0.02);
+                const trendLower = trend.toLowerCase() as 'bullish' | 'bearish' | 'neutral';
+                optionContextMap.set(symbol, {
+                    latest,
+                    atr,
+                    rsi,
+                    trendLower,
+                    allTimeframes,
+                    cleanData,
+                });
 
-                // Calculate 24h Change and Volume Analysis
+                // Calculate 24h Change and Volume Analysis (prefer live Public.com changePercent when available)
                 let change24h = 0;
                 let volume = 0;
                 let volumeAvg1y = 0;
                 let volumeDiff = 0;
 
-
-                if (usingAlpaca && cleanData.length > 1) {
+                if (cleanData.length > 1) {
                     const last = cleanData[cleanData.length - 1];
                     const prev = cleanData[cleanData.length - 2];
                     change24h = ((last.close - prev.close) / prev.close) * 100;
-                    volume = last.volume;
+                    volume = last.volume || 0;
                     const stats = calcVolStats(cleanData);
                     volumeAvg1y = stats.avg;
                     volumeDiff = stats.diff;
-                } else if (quote?.price) {
+                }
+                if (publicQuote && publicQuote.price > 0 && typeof publicQuote.changePercent === 'number' && publicQuote.changePercent !== 0) {
+                    change24h = publicQuote.changePercent;
+                    if (publicQuote.volume > 0) volume = publicQuote.volume;
+                } else if (!usingAlpaca && quote?.price) {
                     change24h = (quote.price.regularMarketChangePercent || 0) * 100;
-                    volume = quote.price.regularMarketVolume || 0;
-                    if (cleanData.length > 1) {
-                        const stats = calcVolStats(cleanData);
-                        volumeAvg1y = stats.avg;
-                        volumeDiff = stats.diff;
+                    if (quote.price.regularMarketVolume) volume = quote.price.regularMarketVolume;
+                }
+
+                // 20-day Volume Surge detection (>1.5x avg): strengthens active directional trend
+                if (cleanData.length >= 21 && volume > 0) {
+                    const vol20dAvg = cleanData.slice(-21, -1).reduce((sum: number, d: any) => sum + (d.volume || 0), 0) / 20;
+                    if (vol20dAvg > 0 && volume > vol20dAvg * 1.5) {
+                        volumeSurge = true;
+                        techScore = trend === 'BEARISH'
+                            ? Math.max(0, techScore - 10)
+                            : Math.min(100, techScore + 10);
                     }
-                } else if (cleanData.length > 1) {
-                    const last = cleanData[cleanData.length - 1];
-                    const prev = cleanData[cleanData.length - 2];
-                    change24h = ((last.close - prev.close) / prev.close) * 100;
-                    volume = last.volume;
-                    const stats = calcVolStats(cleanData);
-                    volumeAvg1y = stats.avg;
-                    volumeDiff = stats.diff;
+                }
+
+                // 7. PASS 1 COMPOSITE SCORE (supports both BULLISH calls and BEARISH puts)
+                let finalScore = computeTopPicksCompositeScore({
+                    trend,
+                    technicalScore: Math.round(techScore),
+                    fundamentalScore: Math.round(fundScore),
+                    analystScore: Math.round(analystScore),
+                    sentimentScore: Math.round(socialScore),
+                    weights: { W_TECH, W_FUND, W_ANALYST, W_SOCIAL },
+                });
+                if (discoveryScore > 0 && W_DISCOVERY > 0) {
+                    finalScore = Math.max(0, Math.min(100, Math.round(finalScore + discoveryScore * W_DISCOVERY)));
                 }
 
                 // Reasons
                 const reasons: string[] = [];
                 if (discovery) reasons.push(`🔍 ${discovery.signal}`);
                 if (trend === 'BULLISH') reasons.push("Strong Technical Uptrend");
-                if (techScore > 70) reasons.push("Bullish Momentum (RSI)");
+                else if (trend === 'BEARISH') reasons.push("Strong Technical Breakdown");
+                if (trend === 'BULLISH' && techScore > 70) reasons.push("Bullish Momentum (RSI)");
+                if (trend === 'BEARISH' && techScore < 30) reasons.push("Bearish Breakdown Momentum");
                 if (near52wHigh) reasons.push('🏔️ Near 52W High');
                 if (outperformingSPY) reasons.push('📈 Outperforming SPY');
                 if (volumeSurge) reasons.push('🔥 Volume Surge');
@@ -520,20 +659,8 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
                 if (analystScore > 80) reasons.push(`Analyst Consensus: ${ratingText}`);
                 if (epsSurpriseCount >= 2) reasons.push('📊 2x EPS Beat');
                 else if (epsSurpriseCount === 1) reasons.push('📊 EPS Beat');
-                if (socialScore > 75) reasons.push("High Social Interest");
+                if (socialScore > 75) reasons.push("High News Sentiment");
                 if (volumeDiff > 50) reasons.push(`High Volume (+${Math.round(volumeDiff)}%)`);
-
-                // Generate Option Signal
-                // Use ATR if available, else 2% proxy
-                const atr = latest.atr14 || (latest.close * 0.02);
-                const trendLower = trend.toLowerCase() as 'bullish' | 'bearish' | 'neutral';
-                const optionSignal = await generateOptionSignal(latest.close, atr, trendLower, rsi, latest.ema50, latest, symbol, undefined, undefined, undefined, false, allTimeframes);
-
-
-                // Add option reason if high confidence
-                if (optionSignal.type !== 'WAIT') {
-                    reasons.push(`🎯 Option Setup: ${optionSignal.type} @ $${optionSignal.strike}`);
-                }
 
                 return {
                     symbol,
@@ -568,8 +695,8 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
                     volumeAvg1y,
                     volumeDiff,
                     sector: currentSectorMap[symbol] || quote?.assetProfile?.sector || 'Other',
-
-                    suggestedOption: optionSignal
+                    vixLevel: vix,
+                    vixRegime: weights.regimeName
                 } as ConvictionStock;
 
             } catch (e) {
@@ -600,90 +727,179 @@ export async function scanConviction(forceRefresh = false, returnAll = false): P
         }
     }
 
-    // Sort by score desc
+    // Sort Pass 1 results by directional score desc
     const sortedRaw = results.sort((a, b) => b.score - a.score);
 
-    // Quality gate: require minimum sub-scores to avoid technically broken stocks
-    // (Alpha Hunter intentionally skips this to stay broader)
+    // Directional quality gate (supports both BULLISH calls and BEARISH puts)
     const qualityGated = sortedRaw.filter(r =>
-        r.technicalScore >= MIN_TECHNICAL_SCORE && r.analystScore >= MIN_ANALYST_SCORE
+        passesTopPicksQualityGate(r, MIN_TECHNICAL_SCORE, MIN_ANALYST_SCORE)
     );
-    logger.log(`✅ [Top Picks] Quality gate: ${sortedRaw.length} → ${qualityGated.length} stocks (technicalScore ≥${MIN_TECHNICAL_SCORE} & analystScore ≥${MIN_ANALYST_SCORE})`);
+    logger.log(`✅ [Top Picks] Quality gate: ${sortedRaw.length} → ${qualityGated.length} stocks (directional gates)`);
 
-    // Sector diversity cap: max MAX_STOCKS_PER_SECTOR (currently 6) stocks per sector
-    // (audit fix #7: this comment said "max 3" while the constant has been 6 for a
-    // while — drifted out of sync. Read MAX_STOCKS_PER_SECTOR in lib/constants.ts
-    // for the live value rather than trusting a hardcoded number in a comment.)
-    const sectorCounts: Record<string, number> = {};
-    const diversified = qualityGated.filter(r => {
-        const sector = r.sector || 'Other';
-        sectorCounts[sector] = (sectorCounts[sector] || 0) + 1;
-        return sectorCounts[sector] <= MAX_STOCKS_PER_SECTOR;
-    });
+    // Sector diversity cap (max MAX_STOCKS_PER_SECTOR stocks per sector)
+    const diversified = applySectorDiversityCap(qualityGated, MAX_STOCKS_PER_SECTOR);
     logger.log(`🏦 [Top Picks] Sector cap applied: ${qualityGated.length} → ${diversified.length} stocks (max ${MAX_STOCKS_PER_SECTOR} per sector)`);
 
-    // Score >= CONVICTION_SCORE_THRESHOLD (currently 50, not 75 — audit fix #7:
-    // this comment was stale; see lib/constants.ts for the live value)
-    const sortedFiltered = diversified.filter(r => r.score >= CONVICTION_SCORE_THRESHOLD);
+    // Pass 2: Fetch option chains + earnings risk ONLY for the top qualifying candidates
+    const MAX_OPTION_CANDIDATES = 45;
+    const optionCandidates = diversified
+        .filter(r => r.score >= CONVICTION_SCORE_THRESHOLD - 5)
+        .slice(0, MAX_OPTION_CANDIDATES);
 
-    // Update Cache
-    global._megaCapCacheV9 = {
-        data: sortedFiltered,
-        rawData: sortedRaw,
-        timestamp: Date.now()
-    };
-    await saveToBlob(RELATIVE_CONVICTION_CACHE_PATH, global._megaCapCacheV9);
-    isScanning = false;
-    console.log(`🏁 [Scanner] Scan complete. Found ${sortedRaw.length} total → ${sortedFiltered.length} Top Picks (quality + sector + score filtered).`);
-    return returnAll ? sortedRaw : sortedFiltered;
+    logger.log(`🎯 [Top Picks] Pass 2 option & earnings enrichment for ${optionCandidates.length}/${sortedRaw.length} candidates...`);
+    const OPTION_CHUNK_SIZE = 10;
+    for (let i = 0; i < optionCandidates.length; i += OPTION_CHUNK_SIZE) {
+        const chunk = optionCandidates.slice(i, i + OPTION_CHUNK_SIZE);
+        await Promise.all(chunk.map(async (candidate) => {
+            const ctx = optionContextMap.get(candidate.symbol);
+            if (!ctx) return;
+            try {
+                const optionSignal = await generateOptionSignal(
+                    ctx.latest.close,
+                    ctx.atr,
+                    ctx.trendLower,
+                    ctx.rsi,
+                    ctx.latest.ema50,
+                    ctx.latest,
+                    candidate.symbol,
+                    undefined,
+                    undefined,
+                    undefined,
+                    false,
+                    ctx.allTimeframes,
+                    ctx.cleanData
+                );
+
+                candidate.suggestedOption = optionSignal;
+                const adj = applyEarningsRiskAdjustment(candidate.score, optionSignal.earningsModifier);
+                candidate.score = adj.score;
+
+                if (adj.reason) {
+                    if (adj.reason.startsWith('⚠️') || adj.reason.startsWith('📅')) {
+                        candidate.reasons.unshift(adj.reason);
+                    } else {
+                        candidate.reasons.push(adj.reason);
+                    }
+                }
+                if (optionSignal.type !== 'WAIT') {
+                    candidate.reasons.push(`🎯 Option Setup: ${optionSignal.type} @ $${optionSignal.strike}`);
+                }
+            } catch (e) {
+                console.warn(`[Top Picks] Option enrichment failed for ${candidate.symbol}:`, e);
+            }
+        }));
+    }
+
+    sortedRaw.sort((a, b) => b.score - a.score);
+    const sortedFiltered = optionCandidates
+        .filter(r => r.score >= CONVICTION_SCORE_THRESHOLD)
+        .sort((a, b) => b.score - a.score);
+
+            // Update Cache
+            global._megaCapCacheV9 = {
+                data: sortedFiltered,
+                rawData: sortedRaw,
+                timestamp: Date.now(),
+                vix,
+                vixRegime: weights.regimeName
+            };
+            await saveToBlob(RELATIVE_CONVICTION_CACHE_PATH, global._megaCapCacheV9);
+            console.log(`🏁 [Scanner] Scan complete. Found ${sortedRaw.length} total → ${sortedFiltered.length} Top Picks (quality + sector + score filtered).`);
+            return { data: sortedFiltered, rawData: sortedRaw };
+        } finally {
+            isScanning = false;
+        }
+    })().finally(() => {
+        inFlightConvictionScan = null;
+    });
+
+    inFlightConvictionScan = scanPromise;
+    const res = await scanPromise;
+    return returnAll ? res.rawData : res.data;
 }
 
 // Alpha Hunter - Broader Market Scan with Smart Discovery
 export async function scanAlphaHunter(forceRefresh = false, returnAll = false): Promise<ConvictionStock[]> {
     const marketSession = publicClient.getMarketSession();
 
-    // Load from Vercel Blob / Local Storage on cold start
-    if (!global._alphaHunterCacheV8 && !forceRefresh) {
-        global._alphaHunterCacheV8 = await getFromBlob<{ data: ConvictionStock[], rawData: ConvictionStock[], timestamp: number } | null>(
+    // Hydrate from Vercel Blob / Local Storage on cold start
+    if (!global._alphaHunterCacheV8) {
+        global._alphaHunterCacheV8 = await getFromBlob<{ data: ConvictionStock[], rawData: ConvictionStock[], timestamp: number, vix?: number, vixRegime?: string } | null>(
             RELATIVE_ALPHA_CACHE_PATH,
             null
         );
     }
 
-    // Logic: If market is OFF, only scan if cache is empty.
-    if (marketSession === 'OFF' && global._alphaHunterCacheV8 && !forceRefresh) {
-        logger.log("🌙 Market is CLOSED. Serving preserved Alpha Hunter cache.");
-        return returnAll ? global._alphaHunterCacheV8.rawData : global._alphaHunterCacheV8.data;
+    const cached = global._alphaHunterCacheV8;
+    const withinCooldown = Boolean(cached && Date.now() - cached.timestamp < REFRESH_COOLDOWN_MS);
+    const effectiveForceRefresh = forceRefresh && !withinCooldown;
+
+    if (forceRefresh && withinCooldown && cached) {
+        console.log("⚡ [Alpha Hunter] Manual refresh within 2m cooldown — serving cached data");
+        return returnAll ? cached.rawData : cached.data;
+    }
+
+    // Off-hours rule: serve cached snapshot ONLY if it is already newer than the last market close
+    if (marketSession === 'OFF' && cached && !effectiveForceRefresh && !isCacheStaleOffHours(cached.timestamp)) {
+        logger.log("🌙 Market is CLOSED. Serving post-close Alpha Hunter cache.");
+        return returnAll ? cached.rawData : cached.data;
     }
 
     // Return cached data if valid
-    if (!forceRefresh && global._alphaHunterCacheV8 && (Date.now() - global._alphaHunterCacheV8.timestamp < CACHE_TTL)) {
-        const isStale = isCacheStaleBy930AM(global._alphaHunterCacheV8.timestamp);
+    if (!effectiveForceRefresh && cached && (Date.now() - cached.timestamp < CACHE_TTL)) {
+        const isStale = isCacheStaleBy930AM(cached.timestamp);
         if (!isStale) {
             console.log("⚡ Returning cached Alpha Hunter data");
-            return returnAll ? global._alphaHunterCacheV8.rawData : global._alphaHunterCacheV8.data;
+            return returnAll ? cached.rawData : cached.data;
         }
     }
 
-    // Clear old cache to force immediate update for user
-    if (forceRefresh) global._alphaHunterCacheV8 = null;
+    if (inFlightAlphaScan) {
+        console.log("⏳ [Alpha Hunter] Joining in-flight Alpha Hunter scan");
+        const shared = await inFlightAlphaScan;
+        return returnAll ? shared.rawData : shared.data;
+    }
 
-    isScanning = true;
-    const results: ConvictionStock[] = [];
+    // Clear old cache to force immediate update
+    if (effectiveForceRefresh) global._alphaHunterCacheV8 = null;
 
-    // Score weightings - balanced to prevent social/discovery dominance
-    const W_TECH = 0.25;
-    const W_FUND = 0.20; // Raised from 0.10 — fundamentals now matters more
-    const W_ANALYST = 0.10;
-    const W_SOCIAL = 0.15;
-    const W_DISCOVERY = 0.30; // Reduced from 0.40 — discovery still important but balanced
+    const scanPromise = (async (): Promise<ScanCacheResult> => {
+        isScanning = true;
+        try {
+            const results: ConvictionStock[] = [];
+
+    // Fetch VIX level to determine weights dynamically
+    let vix = 18; // fallback
+    try {
+        const vixQuote = await yahooFinance.quote('^VIX').catch(() => null);
+        if (vixQuote && vixQuote.regularMarketPrice != null) {
+            vix = vixQuote.regularMarketPrice;
+        }
+    } catch (e) {
+        console.error('[VIX Regime Detector] Failed to fetch VIX from Yahoo, using default 18:', e);
+    }
+    const weights = getVixRegimeWeights(vix, true); // true for Alpha Hunter (uses discovery weight)
+    console.log(`[VIX Regime Detector] Alpha Hunter VIX: ${vix.toFixed(2)} -> Regime: ${weights.regimeName}`);
+    console.log(`[VIX Regime Detector] Selected weights: Tech=${weights.W_TECH.toFixed(2)}, Fund=${weights.W_FUND.toFixed(2)}, Analyst=${weights.W_ANALYST.toFixed(2)}, Sentiment=${weights.W_SOCIAL.toFixed(2)}, Discovery=${weights.W_DISCOVERY.toFixed(2)}`);
+
+    const { W_TECH, W_FUND, W_ANALYST, W_SOCIAL, W_DISCOVERY } = weights;
 
     console.log("🚀 Starting Alpha Hunter Scan (Full Market)...");
     console.log("🔑 Public.com API Status:", publicClient.isConfigured() ? "Configured (Live) ✅" : "Missing (Estimated) ⚠️");
 
-    // Build symbol list - combine broader watchlist with dynamic discoveries
-    let symbolsToScan: string[] = [...ALPHA_HUNTER_WATCHLIST];
-    let discoveryMap = new Map<string, DiscoveredStock>();
+    // Build symbol list - prioritize Smart Discovery movers ahead of baseline watchlist
+    const discoveryMap = new Map<string, DiscoveredStock>();
+    const discoveredSymbols: string[] = [];
+
+    interface AlphaOptionContext {
+        latest: any;
+        atr: number;
+        rsi: number;
+        trendLower: 'bullish' | 'bearish' | 'neutral';
+        allTimeframes: any[];
+        cleanData: any[];
+    }
+    const alphaOptionContextMap = new Map<string, AlphaOptionContext>();
 
     // Enable Smart Discovery for Alpha Hunter
     console.log("🔍 Running Smart Discovery scan...");
@@ -691,14 +907,16 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
         const discoveries = await runSmartScan();
         for (const d of discoveries) {
             discoveryMap.set(d.symbol, d);
-            if (!symbolsToScan.includes(d.symbol)) {
-                symbolsToScan.push(d.symbol);
+            if (!discoveredSymbols.includes(d.symbol)) {
+                discoveredSymbols.push(d.symbol);
             }
         }
-        console.log(`✨ Smart Discovery added ${discoveries.length} new candidates`);
+        console.log(`✨ Smart Discovery prioritized ${discoveredSymbols.length} candidates`);
     } catch (e) {
         console.error("Smart Discovery failed:", e);
     }
+
+    const symbolsToScan = Array.from(new Set([...discoveredSymbols, ...ALPHA_HUNTER_WATCHLIST])).slice(0, MAX_SYMBOLS_PER_SCAN);
 
     // Fetch Dynamic Sector Map
     const currentSectorMap = await getSectorMap();
@@ -716,8 +934,7 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
         console.warn('[Alpha Hunter] SPY fetch failed for relative strength, skipping RS signal');
     }
 
-    // Limit total symbols to prevent timeout
-    symbolsToScan = symbolsToScan.slice(0, 300);
+    // MAX_SYMBOLS_PER_SCAN cap already applied when prioritizing discovered symbols
     console.log(`📊 Total symbols to scan: ${symbolsToScan.length}`);
 
     // 4. Batch Processing Helper
@@ -731,7 +948,7 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
                 // 1. Fetch Data (Optimized: Alpaca first, Yahoo fallback)
                 console.log(`[Alpha Hunter] Fetching data for ${symbol}...`);
                 const [quote, socialNews] = await Promise.all([
-                    (yahooFinance.quoteSummary(symbol, { modules: ['financialData', 'defaultKeyStatistics', 'recommendationTrend', 'price', 'assetProfile'] }) as Promise<any>).catch(e => { console.error(`[Yahoo] Quote Error ${symbol}:`, e.message); return null; }),
+                    (yahooFinance.quoteSummary(symbol, { modules: ['financialData', 'defaultKeyStatistics', 'recommendationTrend', 'price', 'assetProfile', 'earningsHistory'] }) as Promise<any>).catch(e => { console.error(`[Yahoo] Quote Error ${symbol}:`, e.message); return null; }),
                     // Audit fix #4: despite the 'social' type arg, getNewsData() returns
                     // news-headline sentiment (Yahoo + Finnhub NLP bias), not real
                     // Reddit/Twitter/StockTwits data — see lib/news.ts. Labeled
@@ -740,9 +957,9 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
                 ]);
 
                 // Fetch chart data efficiently: Alpaca primary, Yahoo fallback
-                let alpacaBars = await fetchAlpacaBars(symbol, '1Day', 253).catch(() => null);
-                let alpaca1hBars = await fetchAlpacaBars(symbol, '1Hour', 100).catch(() => null);
-                let alpaca1wBars = await fetchAlpacaBars(symbol, '1Week', 52).catch(() => null);
+                const alpacaBars = await fetchAlpacaBars(symbol, '1Day', 253).catch(() => null);
+                const alpaca1hBars = await fetchAlpacaBars(symbol, '1Hour', 100).catch(() => null);
+                const alpaca1wBars = await fetchAlpacaBars(symbol, '1Week', 52).catch(() => null);
                 let yahooChart = null;
 
                 if (!alpacaBars || alpacaBars.length <= 50) {
@@ -907,21 +1124,13 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
                     else { analystScore = 50; ratingText = "Hold"; }
                 }
                 const targetPrice = financialData.targetMeanPrice || 0;
+                const yahooPriceCheck = typeof financialData.currentPrice === 'number'
+                    ? financialData.currentPrice
+                    : (financialData.currentPrice?.raw || 0);
                 // Use Alpaca price if we have it, else valid Yahoo price, else latest close
-                const finalPrice = usingAlpaca ? currentPrice : (financialData.currentPrice?.raw || currentPrice);
+                const finalPrice = usingAlpaca ? currentPrice : (yahooPriceCheck || currentPrice);
 
-                // Audit fix #8: cross-vendor price sanity check. `currentPrice` comes
-                // from Public.com (or an Alpaca bar close as fallback); Yahoo's
-                // financialData.currentPrice is an independent second snapshot. Neither
-                // vendor is checked against the other anywhere else in this pipeline, so
-                // a stale cache entry, a wrong symbol mapping, or an unadjusted stock
-                // split on one side could silently feed a bad price straight into the
-                // score and into suggestedOption's strike math. Large disagreement
-                // (>10%) is treated as a data error and the symbol is skipped; moderate
-                // disagreement (2-10%, plausible from quote-timing/after-hours staleness
-                // alone) is allowed through but flagged via _priceVerified so consumers
-                // know not to fully trust the price.
-                const yahooPriceCheck = financialData.currentPrice?.raw || 0;
+                // Audit fix #8: cross-vendor price sanity check.
                 let priceDisagreementPct: number | undefined;
                 let priceVerified = true;
                 if (currentPrice > 0 && yahooPriceCheck > 0) {
@@ -934,17 +1143,18 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
                 }
 
                 // Upside potential
-                if (targetPrice > finalPrice) {
+                if (finalPrice > 0 && targetPrice > finalPrice) {
                     const upside = ((targetPrice - finalPrice) / finalPrice) * 100;
                     if (upside > 10) analystScore += 10;
                 }
 
-                // EPS surprise / earnings momentum
+                // EPS surprise / earnings momentum (historical quarters from earningsHistory)
                 let epsSurpriseCount = 0;
-                const earningsTrendData = (quote as any)?.earningsTrend?.trend || [];
-                for (const et of earningsTrendData.slice(0, 2)) {
-                    const actual = et?.actual?.raw ?? et?.actual;
-                    const estimate = et?.estimate?.raw ?? et?.estimate;
+                const earningsHistoryData = (quote as any)?.earningsHistory?.history || [];
+                const recentQuarters = [...earningsHistoryData].slice(-2);
+                for (const q of recentQuarters) {
+                    const actual = q?.epsActual?.raw ?? q?.epsActual;
+                    const estimate = q?.epsEstimate?.raw ?? q?.epsEstimate;
                     if (actual != null && estimate != null && Number(actual) > Number(estimate)) {
                         epsSurpriseCount++;
                     }
@@ -961,63 +1171,71 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
                 const discoveryScore = discovery ? discovery.strength : 0;
                 const discoverySource = discovery ? discovery.source : null;
 
-                // 7. TOTAL SCORE (with discovery bonus)
-                const finalScore = (
-                    (techScore * W_TECH) +
-                    (fundScore * W_FUND) +
-                    (analystScore * W_ANALYST) +
-                    (socialScore * W_SOCIAL) +
-                    (discoveryScore * W_DISCOVERY)
-                );
+                // Save context for Pass 2 option & earnings enrichment on top qualifying candidates
+                const atr = latest.atr14 || (latest.close * 0.02);
+                const trendLower = trend.toLowerCase() as 'bullish' | 'bearish' | 'neutral';
+                alphaOptionContextMap.set(symbol, {
+                    latest,
+                    atr,
+                    rsi,
+                    trendLower,
+                    allTimeframes,
+                    cleanData,
+                });
 
-                // Calculate 24h Change and Volume Analysis
+                // Calculate 24h Change and Volume Analysis (prefer live Public.com changePercent when available)
                 let change24h = 0;
                 let volume = 0;
                 let volumeAvg1y = 0;
                 let volumeDiff = 0;
 
-
-                if (usingAlpaca && cleanData.length > 1) {
+                if (cleanData.length > 1) {
                     const last = cleanData[cleanData.length - 1];
                     const prev = cleanData[cleanData.length - 2];
                     change24h = ((last.close - prev.close) / prev.close) * 100;
-                    volume = last.volume;
-                    const stats = calcVolStats(cleanData);
-                    volumeAvg1y = stats.avg;
-                    volumeDiff = stats.diff;
-                } else if (quote?.price) {
-                    change24h = (quote.price.regularMarketChangePercent || 0) * 100;
-                    volume = quote.price.regularMarketVolume || 0;
-                    // If we have chart data from Yahoo, use it for stats
-                    if (cleanData.length > 1) {
-                        const stats = calcVolStats(cleanData);
-                        volumeAvg1y = stats.avg;
-                        volumeDiff = stats.diff;
-                    }
-                } else if (cleanData.length > 1) {
-                    const last = cleanData[cleanData.length - 1];
-                    const prev = cleanData[cleanData.length - 2];
-                    change24h = ((last.close - prev.close) / prev.close) * 100;
-                    volume = last.volume;
+                    volume = last.volume || 0;
                     const stats = calcVolStats(cleanData);
                     volumeAvg1y = stats.avg;
                     volumeDiff = stats.diff;
                 }
+                if (publicQuote && publicQuote.price > 0 && typeof publicQuote.changePercent === 'number' && publicQuote.changePercent !== 0) {
+                    change24h = publicQuote.changePercent;
+                    if (publicQuote.volume > 0) volume = publicQuote.volume;
+                } else if (!usingAlpaca && quote?.price) {
+                    change24h = (quote.price.regularMarketChangePercent || 0) * 100;
+                    if (quote.price.regularMarketVolume) volume = quote.price.regularMarketVolume;
+                }
 
-                // Alpha Hunter: Volume surge detection — boost techScore if today is 1.5x the 20-day avg
+                // Alpha Hunter: Volume surge detection (>1.5x 20-day avg) — strengthens active directional conviction
                 if (cleanData.length >= 21 && volume > 0) {
                     const vol20dAvg = cleanData.slice(-21, -1).reduce((sum: number, d: any) => sum + (d.volume || 0), 0) / 20;
                     if (vol20dAvg > 0 && volume > vol20dAvg * 1.5) {
-                        techScore = Math.min(100, techScore + 10);
                         volumeSurge = true;
+                        techScore = trend === 'BEARISH'
+                            ? Math.max(0, techScore - 10)
+                            : Math.min(100, techScore + 10);
                     }
                 }
+
+                // 7. PASS 1 COMPOSITE SCORE (100% directional base + additive Discovery boost up to +15)
+                const baseComposite = computeTopPicksCompositeScore({
+                    trend,
+                    technicalScore: Math.round(techScore),
+                    fundamentalScore: Math.round(fundScore),
+                    analystScore: Math.round(analystScore),
+                    sentimentScore: Math.round(socialScore),
+                    weights: { W_TECH, W_FUND, W_ANALYST, W_SOCIAL },
+                });
+                const discoveryBonus = Math.round(discoveryScore * W_DISCOVERY);
+                const finalScore = Math.max(0, Math.min(100, baseComposite + discoveryBonus));
 
                 // Reasons
                 const reasons: string[] = [];
                 if (discovery) reasons.push(`🔍 ${discovery.signal}`);
                 if (trend === 'BULLISH') reasons.push("Strong Technical Uptrend");
-                if (techScore > 70) reasons.push("Bullish Momentum (RSI)");
+                else if (trend === 'BEARISH') reasons.push("Strong Technical Breakdown");
+                if (trend === 'BULLISH' && techScore > 70) reasons.push("Bullish Momentum (RSI)");
+                if (trend === 'BEARISH' && techScore < 30) reasons.push("Bearish Breakdown Momentum");
                 if (near52wHigh) reasons.push('🏔️ Near 52W High');
                 if (outperformingSPY) reasons.push('📈 Outperforming SPY');
                 if (volumeSurge) reasons.push('🔥 Volume Surge');
@@ -1025,26 +1243,14 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
                 if (analystScore > 80) reasons.push(`Analyst Consensus: ${ratingText}`);
                 if (epsSurpriseCount >= 2) reasons.push('📊 2x EPS Beat');
                 else if (epsSurpriseCount === 1) reasons.push('📊 EPS Beat');
-                if (socialScore > 75) reasons.push("High Social Interest");
+                if (socialScore > 75) reasons.push("High News Sentiment");
                 if (volumeDiff > 50) reasons.push(`High Volume (+${Math.round(volumeDiff)}%)`);
-
-                // Generate Option Signal
-                // Use ATR if available, else 2% proxy
-                const atr = latest.atr14 || (latest.close * 0.02);
-                const trendLower = trend.toLowerCase() as 'bullish' | 'bearish' | 'neutral';
-                const optionSignal = await generateOptionSignal(latest.close, atr, trendLower, rsi, latest.ema50, latest, symbol, undefined, undefined, undefined, false, allTimeframes);
-
-
-                // Add option reason if high confidence
-                if (optionSignal.type !== 'WAIT') {
-                    reasons.push(`🎯 Option Setup: ${optionSignal.type} @ $${optionSignal.strike}`);
-                }
 
                 return {
                     symbol,
                     name: (quote?.price as any)?.longName || (quote?.price as any)?.shortName || (quote as any)?.displayName || symbol,
                     price: finalPrice,
-                    score: Math.round(finalScore),
+                    score: finalScore,
                     technicalScore: Math.round(techScore),
                     fundamentalScore: Math.round(fundScore),
                     analystScore: Math.round(analystScore),
@@ -1073,8 +1279,8 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
                     volumeAvg1y,
                     volumeDiff,
                     sector: currentSectorMap[symbol] || quote?.assetProfile?.sector || 'Other',
-
-                    suggestedOption: optionSignal
+                    vixLevel: vix,
+                    vixRegime: weights.regimeName
                 } as ConvictionStock;
 
             } catch (e) {
@@ -1105,24 +1311,82 @@ export async function scanAlphaHunter(forceRefresh = false, returnAll = false): 
         }
     }
 
-    // Sort by score desc
+    // Sort Pass 1 results by score desc
     const sortedRaw = results.sort((a, b) => b.score - a.score);
-    // Filter >= 75
-    const sortedFiltered = sortedRaw.filter(r => r.score >= CONVICTION_SCORE_THRESHOLD);
 
-    // Update Cache
-    global._alphaHunterCacheV8 = {
-        data: sortedFiltered,
-        rawData: sortedRaw,
-        timestamp: Date.now()
-    };
-    await saveToBlob(RELATIVE_ALPHA_CACHE_PATH, global._alphaHunterCacheV8);
-    isScanning = false;
+    // Pass 2: Fetch option chains + earnings risk ONLY for top qualifying candidates
+    const MAX_ALPHA_OPTION_CANDIDATES = 50;
+    const optionCandidates = sortedRaw
+        .filter(r => r.score >= CONVICTION_SCORE_THRESHOLD - 5)
+        .slice(0, MAX_ALPHA_OPTION_CANDIDATES);
 
-    const finalReturn = returnAll ? sortedRaw : sortedFiltered;
-    if (finalReturn.length === 0) {
-        return [];
+    console.log(`🎯 [Alpha Hunter] Pass 2 option & earnings enrichment for ${optionCandidates.length}/${sortedRaw.length} candidates...`);
+    const ALPHA_OPTION_CHUNK = 10;
+    for (let i = 0; i < optionCandidates.length; i += ALPHA_OPTION_CHUNK) {
+        const chunk = optionCandidates.slice(i, i + ALPHA_OPTION_CHUNK);
+        await Promise.all(chunk.map(async (candidate) => {
+            const ctx = alphaOptionContextMap.get(candidate.symbol);
+            if (!ctx) return;
+            try {
+                const optionSignal = await generateOptionSignal(
+                    ctx.latest.close,
+                    ctx.atr,
+                    ctx.trendLower,
+                    ctx.rsi,
+                    ctx.latest.ema50,
+                    ctx.latest,
+                    candidate.symbol,
+                    undefined,
+                    undefined,
+                    undefined,
+                    false,
+                    ctx.allTimeframes,
+                    ctx.cleanData
+                );
+
+                candidate.suggestedOption = optionSignal;
+                const adj = applyEarningsRiskAdjustment(candidate.score, optionSignal.earningsModifier);
+                candidate.score = adj.score;
+
+                if (adj.reason) {
+                    if (adj.reason.startsWith('⚠️') || adj.reason.startsWith('📅')) {
+                        candidate.reasons.unshift(adj.reason);
+                    } else {
+                        candidate.reasons.push(adj.reason);
+                    }
+                }
+                if (optionSignal.type !== 'WAIT') {
+                    candidate.reasons.push(`🎯 Option Setup: ${optionSignal.type} @ $${optionSignal.strike}`);
+                }
+            } catch (e) {
+                console.warn(`[Alpha Hunter] Option enrichment failed for ${candidate.symbol}:`, e);
+            }
+        }));
     }
 
-    return finalReturn;
+    sortedRaw.sort((a, b) => b.score - a.score);
+    const sortedFiltered = optionCandidates
+        .filter(r => r.score >= CONVICTION_SCORE_THRESHOLD)
+        .sort((a, b) => b.score - a.score);
+
+            // Update Cache
+            global._alphaHunterCacheV8 = {
+                data: sortedFiltered,
+                rawData: sortedRaw,
+                timestamp: Date.now(),
+                vix,
+                vixRegime: weights.regimeName
+            };
+            await saveToBlob(RELATIVE_ALPHA_CACHE_PATH, global._alphaHunterCacheV8);
+            return { data: sortedFiltered, rawData: sortedRaw };
+        } finally {
+            isScanning = false;
+        }
+    })().finally(() => {
+        inFlightAlphaScan = null;
+    });
+
+    inFlightAlphaScan = scanPromise;
+    const res = await scanPromise;
+    return returnAll ? res.rawData : res.data;
 }

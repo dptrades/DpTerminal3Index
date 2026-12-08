@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
+import RefreshClock from "@/components/RefreshClock";
+import DataFreshnessBadge, { FreshnessStatus, readFreshnessHeaders } from "@/components/DataFreshnessBadge";
 import TerminalGauge from "@/components/terminal/TerminalGauge";
 import MetricCard from "@/components/terminal/MetricCard";
 import SectorPerformanceTerminal from "@/components/terminal/SectorPerformanceTerminal";
-import AITerminalAssessment from "@/components/terminal/AITerminalAssessment";
 import ScoreHistorySparkline from "@/components/terminal/ScoreHistorySparkline";
 import ConditionsChecklist from "@/components/terminal/ConditionsChecklist";
 import DecisionBanner from "@/components/terminal/DecisionBanner";
@@ -68,49 +69,58 @@ export default function TerminalPage() {
   const [mode, setMode] = useState<Mode>("POSITIONAL");
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date>(new Date());
+  const [freshness, setFreshness] = useState<FreshnessStatus>("CACHED");
+  const [dataSource, setDataSource] = useState<string | null>(null);
   const [marketStatus, setMarketStatus] = useState<MarketStatus>(getMarketStatus());
-  const [countdown, setCountdown] = useState(() => {
-    const st = getMarketStatus();
-    return getSecondsToNextBoundary("POSITIONAL", st);
-  });
+  const abortRef = useRef<AbortController | null>(null);
 
-  const fetchData = useCallback(async (b: Benchmark = benchmark, m: Mode = mode) => {
+  const fetchData = useCallback(async (b: Benchmark = benchmark, m: Mode = mode, forceRefresh = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
+    setError(null);
     try {
-      const res = await fetch(`/api/terminal?benchmark=${b}&mode=${m}`);
+      const refreshQuery = forceRefresh ? "&refresh=true" : "";
+      const res = await fetch(`/api/terminal?benchmark=${b}&mode=${m}${refreshQuery}`, { signal: controller.signal });
+      if (!res.ok) {
+        throw new Error(`Terminal request failed (${res.status})`);
+      }
+      const meta = readFreshnessHeaders(res);
       const json = await res.json();
+      if (controller.signal.aborted) return;
       setData(json);
-      setLastUpdated(new Date());
-      const status = getMarketStatus();
-      setMarketStatus(status);
-      setCountdown(getSecondsToNextBoundary(m, status));
-    } catch (e) {
+      const resolvedDate = res.headers.get("X-Data-Updated-At")
+        ? meta.updatedAt
+        : (json.cachedAt ? new Date(json.cachedAt) : meta.updatedAt);
+      setLastUpdated(resolvedDate);
+      setFreshness(meta.freshness);
+      setDataSource(meta.source);
+      setMarketStatus(getMarketStatus());
+    } catch (e: unknown) {
+      if ((e as Error)?.name === 'AbortError') return;
       console.error("Failed to fetch terminal data", e);
+      setError((e as Error)?.message || "Failed to load terminal data");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }, [benchmark, mode]);
 
-  useEffect(() => { fetchData(benchmark, mode); }, [benchmark, mode]);
+  useEffect(() => {
+    fetchData(benchmark, mode);
+    return () => abortRef.current?.abort();
+  }, [benchmark, mode, fetchData]);
 
   useEffect(() => {
-    const tick = setInterval(() => {
+    const id = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      const status = getMarketStatus();
-      setMarketStatus(status);
-      const interval = getRefreshInterval(mode, status);
-      if (interval === 0) return;
-      setCountdown(prev => {
-          if (prev <= 1) {
-            fetchData(benchmark, mode);
-            return getSecondsToNextBoundary(mode, status);
-          }
-          return prev - 1;
-        });
-    }, 1000);
-    return () => clearInterval(tick);
-  }, [benchmark, mode, fetchData]);
+      setMarketStatus(getMarketStatus());
+    }, 30_000);
+    return () => clearInterval(id);
+  }, []);
 
   const handleBenchmarkChange = (b: Benchmark) => { if (b !== benchmark) setBenchmark(b); };
   const handleModeChange = (m: Mode) => { if (m !== mode) setMode(m); };
@@ -118,9 +128,7 @@ export default function TerminalPage() {
   const scoreDelta: number = data?.scoreDelta ?? 0;
   const emaDivergence: boolean = data?.emaDivergence ?? false;
   const slotSeconds = (mode === "TACTICAL" ? 5 : 15) * 60;
-  const progressPct = Math.min(100, ((slotSeconds - countdown) / slotSeconds) * 100);
-  const minutesLeft = Math.floor(countdown / 60);
-  const secondsLeft = countdown % 60;
+  const initialCountdown = getSecondsToNextBoundary(mode, marketStatus);
 
   const msConfig: Record<MarketStatus, { label: string; color: string; dot: string }> = {
     OPEN:        { label: "MARKET OPEN",   color: "text-[#00FF94]", dot: "bg-[#00FF94]" },
@@ -215,25 +223,25 @@ export default function TerminalPage() {
               <NotificationBell />
             </div>
 
-            {/* Refresh Timer */}
-            <div className="flex items-center gap-3 bg-white/5 px-4 py-1.5 rounded-xl border border-white/5 min-w-[120px]">
-              <div className="relative w-6 h-6 shrink-0">
-                <svg className="w-6 h-6 transform -rotate-90">
-                  <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" fill="transparent" className="text-white/5" />
-                  <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" fill="transparent" className="text-[#00FF94] transition-all duration-1000"
-                    strokeDasharray={62.8} strokeDashoffset={62.8 * (1 - progressPct / 100)} />
-                </svg>
-                <div className="absolute inset-0 flex items-center justify-center">
-                  <Clock className="w-2.5 h-2.5 text-white/70" />
-                </div>
-              </div>
-              <div className="flex flex-col">
-                <span className="text-[10px] font-bold tabular-nums leading-none">
-                  {minutesLeft}:{secondsLeft.toString().padStart(2, "0")}
-                </span>
-                <span className="text-[8px] text-white/50 uppercase tracking-tighter font-bold">Refresh</span>
-              </div>
-            </div>
+            {/* Refresh Timer + Freshness Telemetry */}
+            <DataFreshnessBadge
+              compact
+              updatedAt={lastUpdated}
+              freshness={freshness}
+              source={dataSource}
+              onRefresh={() => fetchData(benchmark, mode, true)}
+              refreshing={loading}
+            />
+            <RefreshClock
+              total={slotSeconds}
+              initialSeconds={initialCountdown}
+              resetKey={`${benchmark}-${mode}-${lastUpdated.getTime()}`}
+              isActive={() => getRefreshInterval(mode, getMarketStatus()) > 0}
+              onComplete={() => fetchData(benchmark, mode)}
+              size="sm"
+              color="#00FF94"
+              label="Refresh"
+            />
           </div>
         </div>
       </div>
@@ -249,20 +257,13 @@ export default function TerminalPage() {
 
       {/* ── Main Content ────────────────────────────────────── */}
       <div className="p-6 max-w-[1800px] mx-auto">
-        {loading && data && (
-          <div className="fixed inset-0 z-30 bg-[#05070A]/40 backdrop-blur-[2px] flex items-center justify-center pointer-events-none">
-            <div className="flex items-center gap-3 bg-[#0B0F17] border border-white/10 rounded-xl px-6 py-3">
-              <div className="px-2 py-0.5 rounded border border-[#00FF94]/20 bg-[#00FF94]/5 select-none">
-                <span className="text-[10px] font-extrabold tracking-widest text-[#00FF94]">V5.0</span>
-              </div>
-              {data?.marketStatus && (
-                <div className={`px-2 py-0.5 rounded border ${data.marketStatus.isOpen ? "border-[#00FF94]/20 bg-[#00FF94]/5" : "border-white/10 bg-white/5"} select-none`}>
-                  <span className={`text-[9px] font-extrabold tracking-widest ${data.marketStatus.isOpen ? "text-[#00FF94]" : "text-white/70 uppercase"}`}>
-                    {data.marketStatus.label}
-                  </span>
-                </div>
-              )}
+        {error && (
+          <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-300">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{error}</span>
             </div>
+            <button onClick={() => fetchData(benchmark, mode)} className="px-3 py-1 rounded bg-red-500/20 hover:bg-red-500/30 text-white font-semibold">Retry</button>
           </div>
         )}
 

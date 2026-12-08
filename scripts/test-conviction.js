@@ -1,6 +1,4 @@
 
-const fetch = require('node-fetch');
-
 async function testConvictionApi(ticker) {
     console.log(`Testing API for ${ticker}...`);
     try {

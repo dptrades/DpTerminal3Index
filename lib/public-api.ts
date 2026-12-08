@@ -55,10 +55,14 @@ export class PublicClient {
     private token: string | null = null;
     private tokenExpiry: number = 0;
     private accountId: string | null = null;
+    private authPromise: Promise<string> | null = null;
+    private accountPromise: Promise<string> | null = null;
     public lastError: string | null = null;
     private throttledUntil: number = 0;
     private quoteCache: Map<string, { data: PublicQuote; expiry: number }> = new Map();
     private chainCache: Map<string, { data: PublicOptionChain; expiry: number }> = new Map();
+    private readonly MAX_QUOTE_CACHE = 500;
+    private readonly MAX_CHAIN_CACHE = 100;
     private CACHE_TTL = 60 * 1000; // 60 seconds cache for quotes (matches 1-min polling interval)
     private CHAIN_TTL = 5 * 60 * 1000; // 5 minutes cache for option chains (increased for reliability)
 
@@ -83,61 +87,86 @@ export class PublicClient {
             return '';
         }
 
-        try {
-            console.log(`[PublicAPI] Requesting auth token...`);
-            const response = await axios.post(`${BASE_URL}/userapiauthservice/personal/access-tokens`, {
-                secret: this.apiSecret,
-                validityInMinutes: 60
-            });
-
-            if (response.data && response.data.accessToken) {
-                console.log(`[PublicAPI] Auth token obtained successfully. Expiry: ${new Date(Date.now() + (55 * 60 * 1000)).toLocaleTimeString()}`);
-                this.token = response.data.accessToken;
-                this.tokenExpiry = Date.now() + (55 * 60 * 1000);
-                this.lastError = null;
-                return this.token!;
-            } else {
-                this.lastError = response.data?.message || 'Invalid response';
-                console.error(`[PublicAPI] Auth token missing in response:`, JSON.stringify(response.data));
-            }
-        } catch (error: any) {
-            this.lastError = error.response?.data?.message || error.message;
-            console.error(`[PublicAPI] Auth error:`, error.response?.status, JSON.stringify(error.response?.data) || error.message);
+        if (this.authPromise) {
+            return this.authPromise;
         }
-        return '';
+
+        this.authPromise = (async () => {
+            try {
+                console.log(`[PublicAPI] Requesting auth token...`);
+                const response = await axios.post(
+                    `${BASE_URL}/userapiauthservice/personal/access-tokens`,
+                    {
+                        secret: this.apiSecret,
+                        validityInMinutes: 60
+                    },
+                    { timeout: 8000 }
+                );
+
+                if (response.data && response.data.accessToken) {
+                    console.log(`[PublicAPI] Auth token obtained successfully. Expiry: ${new Date(Date.now() + (55 * 60 * 1000)).toLocaleTimeString()}`);
+                    this.token = response.data.accessToken;
+                    this.tokenExpiry = Date.now() + (55 * 60 * 1000);
+                    this.lastError = null;
+                    return this.token!;
+                } else {
+                    this.lastError = response.data?.message || 'Invalid response';
+                    console.error(`[PublicAPI] Auth token missing in response:`, JSON.stringify(response.data));
+                }
+            } catch (error: any) {
+                this.lastError = error.response?.data?.message || error.message;
+                console.error(`[PublicAPI] Auth error:`, error.response?.status, JSON.stringify(error.response?.data) || error.message);
+            } finally {
+                this.authPromise = null;
+            }
+            return '';
+        })();
+
+        return this.authPromise;
     }
 
     private async getAccountId(): Promise<string> {
         if (this.accountId) return this.accountId;
 
-        const token = await this.getAuthToken();
-        if (!token) return '';
-
-        try {
-            console.log(`[PublicAPI] Fetching account info...`);
-            const response = await axios.get(`${BASE_URL}/userapigateway/trading/account`, {
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                    'Accept': 'application/json, text/plain, */*',
-                    'Origin': 'https://public.com',
-                    'Referer': 'https://public.com/'
-                }
-            });
-
-            if (response.data && response.data.accounts && response.data.accounts.length > 0) {
-                // Use the first brokerage account found
-                const account = response.data.accounts.find((a: any) => a.accountType === 'BROKERAGE') || response.data.accounts[0];
-                this.accountId = account.accountId;
-                console.log(`[PublicAPI] Account ID obtained: ${this.accountId}`);
-                return this.accountId!;
-            } else {
-                console.error(`[PublicAPI] No accounts found in response:`, response.data);
-            }
-        } catch (error: any) {
-            console.error(`[PublicAPI] Account fetch error:`, error.response?.status, error.response?.data || error.message);
+        if (this.accountPromise) {
+            return this.accountPromise;
         }
-        return '';
+
+        this.accountPromise = (async () => {
+            const token = await this.getAuthToken();
+            if (!token) return '';
+
+            try {
+                console.log(`[PublicAPI] Fetching account info...`);
+                const response = await axios.get(`${BASE_URL}/userapigateway/trading/account`, {
+                    timeout: 8000,
+                    headers: {
+                        'Authorization': `Bearer ${token}`,
+                        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                        'Accept': 'application/json, text/plain, */*',
+                        'Origin': 'https://public.com',
+                        'Referer': 'https://public.com/'
+                    }
+                });
+
+                if (response.data && response.data.accounts && response.data.accounts.length > 0) {
+                    // Use the first brokerage account found
+                    const account = response.data.accounts.find((a: any) => a.accountType === 'BROKERAGE') || response.data.accounts[0];
+                    this.accountId = account.accountId;
+                    console.log(`[PublicAPI] Account ID obtained: ${this.accountId}`);
+                    return this.accountId!;
+                } else {
+                    console.error(`[PublicAPI] No accounts found in response:`, response.data);
+                }
+            } catch (error: any) {
+                console.error(`[PublicAPI] Account fetch error:`, error.response?.status, error.response?.data || error.message);
+            } finally {
+                this.accountPromise = null;
+            }
+            return '';
+        })();
+
+        return this.accountPromise;
     }
 
     private async request(endpoint: string, method: 'GET' | 'POST' = 'GET', data?: any, params?: any) {
@@ -166,6 +195,7 @@ export class PublicClient {
             const config: any = {
                 method,
                 url: `${BASE_URL}${finalPath}`,
+                timeout: 8000,
                 headers: {
                     'Authorization': `Bearer ${token}`,
                     'Content-Type': 'application/json',
@@ -230,7 +260,7 @@ export class PublicClient {
 
         if (!this.isConfigured()) return null;
 
-        const results = await this.getQuotes([symbol]);
+        const results = await this.getQuotes([symbol], force);
         return results[0] || null;
     }
 
@@ -278,7 +308,11 @@ export class PublicClient {
                         session: this.getMarketSession()
                     };
 
-                    // Update cache
+                    // Update bounded cache
+                    if (this.quoteCache.size >= this.MAX_QUOTE_CACHE && !this.quoteCache.has(signum)) {
+                        const oldestKey = this.quoteCache.keys().next().value;
+                        if (oldestKey) this.quoteCache.delete(oldestKey);
+                    }
                     this.quoteCache.set(signum, { data: quote, expiry: now + this.CACHE_TTL });
                     results.push(quote);
                 });
@@ -342,7 +376,7 @@ export class PublicClient {
             const strikesSet = new Set<number>();
 
             // 2. Decide which expirations to fetch
-            let targetExps = expirations.slice(0, 3);
+            const targetExps = expirations.slice(0, 3);
             if (targetExpiration && !targetExps.includes(targetExpiration)) {
                 if (expirations.includes(targetExpiration)) {
                     targetExps.push(targetExpiration);
@@ -397,7 +431,11 @@ export class PublicClient {
 
             chain.strikes = Array.from(strikesSet).sort((a, b) => a - b);
 
-            // Save to Cache
+            // Save to bounded cache
+            if (this.chainCache.size >= this.MAX_CHAIN_CACHE && !this.chainCache.has(symbol)) {
+                const oldestKey = this.chainCache.keys().next().value;
+                if (oldestKey) this.chainCache.delete(oldestKey);
+            }
             this.chainCache.set(symbol, { data: chain, expiry: Date.now() + this.CHAIN_TTL });
 
             return chain;

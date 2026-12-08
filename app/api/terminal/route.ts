@@ -5,13 +5,19 @@ import { calculateIndicators } from '@/lib/indicators';
 import { fetchAlpacaBars, fetchAlpacaPrice } from '@/lib/alpaca';
 import { finnhubClient } from '@/lib/finnhub';
 import { getPutCallRatio } from '@/lib/options';
+import { encodeSymbol } from '@/lib/validation';
+import { fetchWithTimeout } from '@/lib/http';
+import { isCacheStaleOffHours, isMarketHoliday } from '@/lib/refresh-utils';
 import fs from 'fs';
 import path from 'path';
+
+const ALLOWED_BENCHMARKS = new Set(['SPY', 'QQQ', 'IWM', 'DIA']);
+const ALLOWED_MODES = new Set(['POSITIONAL', 'SWING', 'INTRADAY']);
 
 const yahooFinance = new YahooFinance();
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
 
-import { saveToBlob, getFromBlob } from '@/lib/blob-storage';
+import { saveToBlob, getFromBlob, updateBlobAtomic } from '@/lib/blob-storage';
 
 const RELATIVE_HISTORY_PATH = 'data/terminal_history.json';
 const RELATIVE_CACHE_PATH = 'data/terminal_cache.json';
@@ -28,14 +34,16 @@ async function saveHistory(history: Record<string, number[]>) {
 
 // ── 60-second response cache (key = `${benchmark}-${mode}`) ────────────────────
 const CACHE_TTL_MS = 60_000;
+const TERMINAL_OFFHOURS_COOLDOWN_MS = 2 * 60 * 1000;
+const TERMINAL_LIVE_COOLDOWN_MS = 15_000;
 interface CacheEntry { data: any; ts: number; }
 const apiCache = new Map<string, CacheEntry>();
 
-function getCached(key: string): any | null {
+function getCachedEntry(key: string): CacheEntry | null {
   const entry = apiCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.ts > CACHE_TTL_MS) { apiCache.delete(key); return null; }
-  return entry.data;
+  return entry;
 }
 function setCache(key: string, data: any) {
   apiCache.set(key, { data, ts: Date.now() });
@@ -61,10 +69,12 @@ async function fetchAlpacaQuote(symbol: string): Promise<{ price: number; change
     const apiKey = process.env.ALPACA_API_KEY || '';
     const apiSecret = process.env.ALPACA_API_SECRET || '';
     if (!apiKey || !apiSecret) return null;
+    const encodedSymbol = encodeSymbol(symbol);
     // Use snapshot which includes prev_daily_bar for change%
-    const res = await fetch(
-      `https://data.alpaca.markets/v2/stocks/${symbol}/snapshot?feed=iex`,
-      { headers: { 'APCA-API-KEY-ID': apiKey, 'APCA-API-SECRET-KEY': apiSecret }, cache: 'no-store' }
+    const res = await fetchWithTimeout(
+      `https://data.alpaca.markets/v2/stocks/${encodedSymbol}/snapshot?feed=iex`,
+      { headers: { 'APCA-API-KEY-ID': apiKey, 'APCA-API-SECRET-KEY': apiSecret }, cache: 'no-store' },
+      { timeoutMs: 8000, retries: 1 }
     );
     if (!res.ok) return null;
     const d = await res.json();
@@ -194,33 +204,25 @@ async function getTechnicalSnapshotYahoo(symbol: string) {
 // ── Market Status (ET Time) ──────────────────────────────────────────────────
 function getMarketStatus() {
   const now = new Date();
-  const etTime = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/New_York',
-    hour: 'numeric',
-    minute: 'numeric',
-    hour12: false,
-    weekday: 'long'
-  }).formatToParts(now);
-
-  const hour = parseInt(etTime.find(x => x.type === 'hour')?.value || '0');
-  const minute = parseInt(etTime.find(x => x.type === 'minute')?.value || '0');
-  const weekday = etTime.find(x => x.type === 'weekday')?.value;
-
-  const isWeekend = weekday === 'Saturday' || weekday === 'Sunday';
-  const totalMinutes = hour * 60 + minute;
+  const nyDate = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+  const day = nyDate.getDay();
+  const isWeekend = day === 0 || day === 6;
+  const holiday = isMarketHoliday(nyDate);
+  const totalMinutes = nyDate.getHours() * 60 + nyDate.getMinutes();
   const openMinutes = 9 * 60 + 30; // 09:30
   const closeMinutes = 16 * 60; // 16:00
 
-  const isOpen = !isWeekend && totalMinutes >= openMinutes && totalMinutes < closeMinutes;
+  const isOpen = !isWeekend && !holiday && totalMinutes >= openMinutes && totalMinutes < closeMinutes;
   return { isOpen, label: isOpen ? 'LIVE' : 'MARKET CLOSED' };
 }
 
 // ── Persistence: Full Terminal Cache ──────────────────────────────────────────
 async function saveTerminalCache(key: string, data: any) {
   try {
-    let cache = await getFromBlob<Record<string, any>>(RELATIVE_CACHE_PATH, {});
-    cache[key] = { ...data, cachedAt: new Date().toISOString() };
-    await saveToBlob(RELATIVE_CACHE_PATH, cache);
+    await updateBlobAtomic<Record<string, any>>(RELATIVE_CACHE_PATH, {}, (cache) => ({
+      ...cache,
+      [key]: { ...data, cachedAt: new Date().toISOString() },
+    }));
   } catch (e) {
     console.error("Cache save failed:", e);
   }
@@ -288,12 +290,13 @@ async function getBreadthInternals(): Promise<{ above20: number | null; above50:
       batches.push(SP500_BASKET.slice(i, i + BATCH_SIZE));
     }
 
-    const batchResults = await Promise.all(
-      batches.map(batch =>
-        Promise.all(batch.map(sym => fetchAlpacaBars(sym, '1Day', 205).catch(() => null)))
-      )
-    );
-    const allBars: (any[] | null)[] = batchResults.flat();
+    const allBars: (any[] | null)[] = [];
+    for (const batch of batches) {
+      const res = await Promise.all(
+        batch.map(sym => fetchAlpacaBars(sym, '1Day', 205).catch(() => null))
+      );
+      allBars.push(...res);
+    }
 
     let above20Count = 0, above50Count = 0, above200Count = 0, valid = 0;
 
@@ -328,16 +331,29 @@ async function getBreadthInternals(): Promise<{ above20: number | null; above50:
 export async function GET(request: NextRequest) {
   try {
     const searchParams = request.nextUrl.searchParams;
-    const benchmark = searchParams.get('benchmark') || 'SPY';
-    const mode = (searchParams.get('mode') || 'POSITIONAL').toUpperCase();
+    const rawBenchmark = (searchParams.get('benchmark') || 'SPY').trim().toUpperCase();
+    const rawMode = (searchParams.get('mode') || 'POSITIONAL').trim().toUpperCase();
+    if (!ALLOWED_BENCHMARKS.has(rawBenchmark) || !ALLOWED_MODES.has(rawMode)) {
+      return NextResponse.json({ error: 'Invalid benchmark or mode parameter' }, { status: 400 });
+    }
+    const benchmark = rawBenchmark;
+    const mode = rawMode;
+    const forceRefresh = searchParams.get('refresh') === 'true';
     const cacheKey = `${benchmark}_${mode}`;
     const marketStatus = getMarketStatus();
 
-    // Serve from cache if market is closed
+    // Serve from cache off-hours ONLY if cache is newer than last market close (and respects 2m refresh cooldown)
     if (!marketStatus.isOpen) {
       const cached = await getTerminalCache(cacheKey);
-      if (cached) {
-        console.log(`[Terminal] Cache hit for ${cacheKey} (market closed)`);
+      const cachedTs = cached?.cachedAt ? new Date(cached.cachedAt).getTime() : 0;
+      const withinOffCooldown = cachedTs > 0 && Date.now() - cachedTs < TERMINAL_OFFHOURS_COOLDOWN_MS;
+      const canServeOffHours =
+        Boolean(cached) &&
+        !isCacheStaleOffHours(cachedTs) &&
+        (!forceRefresh || withinOffCooldown);
+
+      if (canServeOffHours) {
+        console.log(`[Terminal] Cache hit for ${cacheKey} (market closed, fresh post-close)`);
         
         // SYNC HEADER: Get the absolute latest market prices from the global cache
         const globalMarket = await getTerminalCache('__GLOBAL_MARKET__');
@@ -346,8 +362,26 @@ export async function GET(request: NextRequest) {
           ...cached,
           topBar: globalMarket?.topBar || cached.topBar, // Prefer global sync
           marketStatus, // CURRENT real-time status
+        }, {
+          headers: {
+            'X-Data-Updated-At': cached.cachedAt || new Date().toISOString(),
+            'X-Data-Freshness': 'POST_CLOSE',
+            'X-Data-Source': 'Alpaca + Yahoo + Public.com',
+          },
         });
       }
+    }
+
+    // Check 60s in-memory TTL cache during active hours (allow forceRefresh past 15s cooldown)
+    const memEntry = getCachedEntry(cacheKey);
+    if (memEntry && (!forceRefresh || Date.now() - memEntry.ts < TERMINAL_LIVE_COOLDOWN_MS)) {
+      return NextResponse.json({ ...memEntry.data, marketStatus }, {
+        headers: {
+          'X-Data-Updated-At': new Date(memEntry.ts).toISOString(),
+          'X-Data-Freshness': 'CACHED',
+          'X-Data-Source': 'Alpaca + Yahoo + Public.com',
+        },
+      });
     }
     console.log(`[Terminal] Cache miss or market open — fetching fresh data for ${cacheKey}`);
 
@@ -786,7 +820,14 @@ Return ONLY valid JSON with this exact structure:
       await saveTerminalCache(cacheKey, finalResponse);
     }
 
-    return NextResponse.json(finalResponse);
+    setCache(cacheKey, finalResponse);
+    return NextResponse.json(finalResponse, {
+      headers: {
+        'X-Data-Updated-At': new Date().toISOString(),
+        'X-Data-Freshness': marketStatus.isOpen ? 'LIVE' : 'POST_CLOSE',
+        'X-Data-Source': 'Alpaca + Yahoo + Public.com',
+      },
+    });
 
   } catch (error) {
     console.error("Terminal API Error:", error);

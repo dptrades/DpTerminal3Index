@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { TrendingUp, TrendingDown, Database } from 'lucide-react';
 
 interface LivePriceDisplayProps {
@@ -30,14 +30,21 @@ export default function LivePriceDisplay({ symbol, fallbackPrice, enabled = true
     const [isLive, setIsLive] = useState(false);
     const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
     const [priceFlash, setPriceFlash] = useState<'up' | 'down' | null>(null);
+    const prevPriceRef = useRef<number | null>(null);
+    const flashTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    const fetchLivePrice = useCallback(async () => {
+    const fetchLivePrice = useCallback(async (signal?: AbortSignal) => {
         if (!enabled || !symbol) return;
 
         try {
-            const res = await fetch(`/api/live-price?symbol=${symbol}`, { cache: 'no-store' });
+            const res = await fetch(`/api/live-price?symbol=${encodeURIComponent(symbol)}`, {
+                cache: 'no-store',
+                signal,
+            });
+            if (signal?.aborted) return;
             if (res.ok) {
                 const data = await res.json();
+                if (signal?.aborted) return;
                 if (data.price !== null && data.price !== undefined) {
                     const isSessionLive = data.marketSession === 'REG';
                     let latestPrice = data.price;
@@ -45,29 +52,26 @@ export default function LivePriceDisplay({ symbol, fallbackPrice, enabled = true
                     let latestChangePercent = data.changePercent;
 
                     if (displayMode === 'regular') {
-                        // STRICTLY show regular market hours price
-                        // If regularMarketPrice is missing (e.g. timeout), fall back to the 4PM close (fallbackPrice) instead of live extended hours (data.price).
                         latestPrice = data.regularMarketPrice || fallbackPrice || data.price;
                         latestChange = data.regularMarketChange || data.change;
                         latestChangePercent = data.regularMarketChangePercent || data.changePercent;
                     } else if (displayMode === 'extended') {
-                        // STRICTLY show extended hours price if available
                         latestPrice = isSessionLive ? data.price : (data.preMarketPrice || data.postMarketPrice || data.price);
                         latestChange = isSessionLive ? data.change : (data.preMarketChange || data.postMarketChange || data.change);
                         latestChangePercent = isSessionLive ? data.changePercent : (data.preMarketChangePercent || data.postMarketChangePercent || data.changePercent);
                     } else {
-                        // 'auto' mode - default behavior
                         latestPrice = isSessionLive ? data.price : (data.regularMarketPrice || fallbackPrice || data.price);
                         latestChange = isSessionLive ? data.change : (data.regularMarketChange || data.change);
                         latestChangePercent = isSessionLive ? data.changePercent : (data.regularMarketChangePercent || data.changePercent);
                     }
 
-                    // Detect price direction change for flash animation
-                    if (priceData?.price) {
-                        if (latestPrice > priceData.price) setPriceFlash('up');
-                        else if (latestPrice < priceData.price) setPriceFlash('down');
+                    // Detect price direction change via ref (avoids infinite refetch loop)
+                    if (prevPriceRef.current !== null) {
+                        if (latestPrice > prevPriceRef.current) setPriceFlash('up');
+                        else if (latestPrice < prevPriceRef.current) setPriceFlash('down');
                         else setPriceFlash(null);
                     }
+                    prevPriceRef.current = latestPrice;
 
                     setPriceData({
                         price: latestPrice,
@@ -82,33 +86,48 @@ export default function LivePriceDisplay({ symbol, fallbackPrice, enabled = true
                     setIsLive(isSessionLive);
                     setLastUpdate(new Date());
 
-                    // Clear flash after animation
-                    setTimeout(() => setPriceFlash(null), 1000);
+                    if (flashTimeoutRef.current) clearTimeout(flashTimeoutRef.current);
+                    flashTimeoutRef.current = setTimeout(() => setPriceFlash(null), 1000);
                 } else {
                     setIsLive(false);
                 }
             } else {
                 console.error(`[LivePriceDisplay] Fetch failed for ${symbol}: Status ${res.status}`);
             }
-        } catch (e) {
+        } catch (e: unknown) {
+            if ((e as Error)?.name === 'AbortError') return;
             console.error('Error fetching live price:', e);
             setIsLive(false);
         }
-    }, [symbol, enabled, priceData?.price]);
+    }, [symbol, enabled, displayMode, fallbackPrice]);
 
     // Fetch on mount + whenever parent's refreshKey changes (synchronized 60s timer)
     useEffect(() => {
-        fetchLivePrice();
-    }, [fetchLivePrice, refreshKey]); // Now depends on fetchLivePrice which depends on enabled
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+            fetchLivePrice(controller.signal);
+        }, 0);
+        return () => {
+            clearTimeout(timer);
+            controller.abort();
+            if (flashTimeoutRef.current) {
+                clearTimeout(flashTimeoutRef.current);
+                flashTimeoutRef.current = null;
+            }
+        };
+    }, [fetchLivePrice, refreshKey]);
 
-    // Reset when symbol changes
-    // Reset when symbol changes
-    // useEffect(() => {
-    //     setPriceData(null);
-    //     setIsLive(false);
-    //     setLastUpdate(null);
-    //     setPriceFlash(null);
-    // }, [symbol]);
+    // Reset stale price state when symbol changes
+    useEffect(() => {
+        prevPriceRef.current = null;
+        const timer = setTimeout(() => {
+            setPriceData(null);
+            setIsLive(false);
+            setLastUpdate(null);
+            setPriceFlash(null);
+        }, 0);
+        return () => clearTimeout(timer);
+    }, [symbol]);
 
     const displayPrice = priceData?.price || fallbackPrice;
     const change = priceData?.change || 0;

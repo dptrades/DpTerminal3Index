@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useMemo } from "react";
 import { Activity, Target, Zap, Clock, Sparkles } from "lucide-react";
 import { MultiTimeframeAnalysis } from "@/lib/market-data";
 import { UnusualOption } from "@/lib/options-flow";
@@ -36,7 +36,10 @@ export default function AIAnalysisWidget({ symbol, analysis, optionsFlow, fundam
         targetPrice,
         rrRatio,
         optionStrategy
-    } = generateSignal(symbol, analysis, optionsFlow, fundamentals);
+    } = useMemo(
+        () => generateSignal(symbol, analysis, optionsFlow, fundamentals),
+        [symbol, analysis, optionsFlow, fundamentals]
+    );
 
     const isBullish = score >= 6.5;
     const isBearish = score <= 4;
@@ -308,11 +311,13 @@ export function generateSignal(symbol: string, analysis: MultiTimeframeAnalysis,
     if (bias === 'BULLISH') {
         stopLoss = daily?.fvg?.type === 'BULLISH' ? daily.fvg.gapLow * 0.995 : (daily?.ema21 ? daily.ema21 * 0.985 : price * 0.97);
         targetPrice = daily?.bollinger?.upper || price * 1.08;
-        rrRatio = (targetPrice - price) / (price - stopLoss);
+        const risk = price - stopLoss;
+        rrRatio = risk > 0 ? (targetPrice - price) / risk : 0;
     } else if (bias === 'BEARISH') {
         stopLoss = daily?.fvg?.type === 'BEARISH' ? daily.fvg.gapHigh * 1.005 : (daily?.ema21 ? daily.ema21 * 1.015 : price * 1.03);
         targetPrice = daily?.bollinger?.lower || price * 0.92;
-        rrRatio = (price - targetPrice) / (stopLoss - price);
+        const risk = stopLoss - price;
+        rrRatio = risk > 0 ? (price - targetPrice) / risk : 0;
     }
 
     if (rrRatio < 0) rrRatio = 0;
@@ -353,13 +358,13 @@ export function generateSignal(symbol: string, analysis: MultiTimeframeAnalysis,
     const entryPrice = price;
     if (executionAction === 'BUY') {
         if (daily?.fvg?.type === 'BULLISH') {
-            entryReason = `Regime: ${regime}. Long entry verified near $${daily.fvg.gapHigh.toFixed(2)} (FVG support). Confluence and R:R ratio ($${rrRatio.toFixed(1)}:1) indicate high entry quality.`;
+            entryReason = `Regime: ${regime}. Long entry verified near $${daily.fvg.gapHigh.toFixed(2)} (FVG support). Confluence and R:R ratio (${rrRatio.toFixed(1)}:1) indicate high entry quality.`;
         } else {
             entryReason = `Regime: ${regime}. Bullish momentum confirmed. Scaling in near the 9 EMA ($${daily?.ema9?.toFixed(2)}) optimizes risk-to-reward. Target: $${targetPrice.toFixed(2)}.`;
         }
     } else if (executionAction === 'SELL') {
         if (daily?.fvg?.type === 'BEARISH') {
-            entryReason = `Regime: ${regime}. Short entry verified near $${daily.fvg.gapLow.toFixed(2)} (FVG ceiling). Confluence and R:R ratio ($${rrRatio.toFixed(1)}:1) indicate high short-sale entry quality.`;
+            entryReason = `Regime: ${regime}. Short entry verified near $${daily.fvg.gapLow.toFixed(2)} (FVG ceiling). Confluence and R:R ratio (${rrRatio.toFixed(1)}:1) indicate high short-sale entry quality.`;
         } else {
             entryReason = `Regime: ${regime}. Bearish momentum confirmed. Short entry optimized near the 9 EMA ($${daily?.ema9?.toFixed(2)}). Target: $${targetPrice.toFixed(2)}.`;
         }

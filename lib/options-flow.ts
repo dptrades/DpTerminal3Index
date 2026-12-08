@@ -1,7 +1,6 @@
 import YahooFinance from 'yahoo-finance2';
 import { OptionsChain, OptionContract } from '../types/options';
-import { publicClient } from './public-api';
-import { schwabClient } from './schwab';
+import { fetchOptionChainPrimary } from './options';
 
 const yahooFinance = new YahooFinance();
 
@@ -19,15 +18,10 @@ export interface UnusualOption {
 }
 
 export async function scanUnusualOptions(symbol: string): Promise<UnusualOption[]> {
-    // 1. Try Schwab First (Primary, 10-min cache) → Public.com fallback
+    // 1. Try Public.com primary → Schwab fallback
     try {
         console.log(`[OptionsFlow] Fetching unusual options for ${symbol}...`);
-        let chain = schwabClient.isConfigured()
-            ? await schwabClient.getOptionChainNormalized(symbol)
-            : null;
-        if (!chain && publicClient.isConfigured()) {
-            chain = await publicClient.getOptionChain(symbol);
-        }
+        const chain = await fetchOptionChainPrimary(symbol);
         if (chain) {
             const unusual: UnusualOption[] = [];
             for (const exp in chain.options) {
@@ -80,14 +74,21 @@ export async function scanUnusualOptions(symbol: string): Promise<UnusualOption[
 
         const targetDates = expirationDates.slice(0, 3);
 
-        for (const date of targetDates) {
-            result.options[0].calls.forEach((c: any) => {
+        for (let idx = 0; idx < targetDates.length; idx++) {
+            const date = targetDates[idx];
+            const expiryResult = idx === 0
+                ? result
+                : await yahooFinance.options(symbol, { ...queryOptions, date: new Date(date * 1000) }).catch(() => null);
+            const optionChain = expiryResult?.options?.[0];
+            if (!optionChain) continue;
+
+            (optionChain.calls || []).forEach((c: any) => {
                 if (isUnusual(c)) {
                     unusual.push(mapToUnusual(symbol, c, 'CALL', new Date(date * 1000)));
                 }
             });
 
-            result.options[0].puts.forEach((p: any) => {
+            (optionChain.puts || []).forEach((p: any) => {
                 if (isUnusual(p)) {
                     unusual.push(mapToUnusual(symbol, p, 'PUT', new Date(date * 1000)));
                 }

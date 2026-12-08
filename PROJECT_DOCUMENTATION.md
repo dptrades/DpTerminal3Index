@@ -59,24 +59,19 @@ Designed for aggressive growth and momentum discovery across the broader market.
 
 ## 3. Secondary Widgets Logic
 
-### **A. Crowd Sentiment (`HeaderSentiment`)**
-Real-time "Mood Ring" for the active stock.
-- **Source**: `app/page.tsx`'s `fetchStockNews()` → `/api/news` → `lib/news-service.ts`'s `getNewsData()`. This is Yahoo Finance headline search blended with Finnhub NLP bias — **not** Reddit or StockTwits; `lib/news.ts` is only the client-side fetch wrapper and `NewsItem` type, not a data source. (Audit fix #7: corrected — the previous text named Reddit/StockTwits, which aren't actually queried anywhere in this codebase.)
-- **Algorithm**: Starts at 50. Each of the last several headlines contributes ±5 (recency-weighted, most-recent headline weighted heaviest, decaying to ±2.5 for the oldest), based on per-headline keyword + Finnhub NLP sentiment — not a raw "% positive headlines" threshold.
+### **A. Crowd Sentiment & News (`NewsFeed`)**
+Real-time sentiment from recent headlines for the active stock.
+- **Source**: `app/page.tsx`'s `fetchStockNews()` → `/api/news` → `lib/news.ts`'s `getNewsData()`. This blends Yahoo Finance headline search with Finnhub NLP sentiment — **not** Reddit or StockTwits.
+- **Algorithm**: Starts at 50. Each of the last several headlines contributes ±5 (recency-weighted, decaying for older items), based on per-headline keyword + Finnhub NLP sentiment.
   - **Green/Bullish**: score ≥ 60.
   - **Red/Bearish**: score ≤ 40.
   - **Grey/Neutral**: 41-59.
 
-### **B. Analyst Ratings (`HeaderAnalyst`)**
-Tracks the flow of institutional upgrades/downgrades for the active stock. **This is a separate, single-stock detail-page widget — it is not the same mechanism as the "Analyst Score" pillar used in the Conviction Score / Alpha Hunter formulas below (see §4.A.3 for that).**
-- **Source**: `app/page.tsx`'s `fetchAnalystRatings()` → `/api/news?type=analyst` → `lib/news-service.ts`'s `getNewsData()` (same Yahoo+Finnhub pipeline as Crowd Sentiment above, just news scoped toward analyst-related headlines).
-- **Logic**: Counts headlines with "upgrade"/"raise"/"buy"/"outperform" vs "downgrade"/"cut"/"sell"/"underperform"/"lower" (verified accurate against `components/HeaderAnalyst.tsx`).
-  - **Net Bullish**: More Upgrades than Downgrades.
-  - **Net Bearish**: More Downgrades than Upgrades.
-  - **Visuals**: Displays green/red ticks for each recent rating change.
+### **B. Analyst Ratings (Conviction Pillar vs Headline Flow)**
+Single-stock news views also track recent upgrade/downgrade headlines (`upgrade`/`raise`/`buy`/`outperform` vs `downgrade`/`cut`/`sell`/`underperform`/`lower`), which is separate from the quantitative **Analyst Score** pillar computed in §4.A.3.
 
-### **C. Sector Heatmap (`/sectors`) - *Coming Soon***
-Visual representation of capital flow across market sectors (Tech, Energy, Finance).
+### **C. Sector Heatmap (`/sectors`)**
+Live representation of capital flow across market sectors (Tech, Energy, Finance, etc.).
 
 ---
 
@@ -130,11 +125,11 @@ Distinct from the `HeaderAnalyst` headline-keyword widget in §3.B — this pill
 *(Audit fix #7: this pillar previously had no breakdown in this document at all — the only "analyst" mechanism described anywhere was §3.B's headline-keyword widget, which could be misread as describing this scoring pillar too. They are unrelated.)*
 
 #### **4. Social Sentiment** - *News-Headline NLP, not live social data*
-- **Source**: `lib/news-service.ts`'s `getNewsData(symbol, 'social')` — same Yahoo headline + Finnhub NLP pipeline as §3.A/§3.B, run over general (not analyst-scoped) news. Despite the `'social'` argument name, this is **not** Reddit, Twitter/X, or StockTwits data.
+- **Source**: `lib/news.ts`'s `getNewsData(symbol, 'social')` — same Yahoo headline + Finnhub NLP pipeline as §3.A, run over general (not analyst-scoped) news. Despite the `'social'` argument name, this is **not** Reddit, Twitter/X, or StockTwits data.
 - **Base**: Starts at 50 (Neutral); shifted by per-headline keyword/NLP sentiment, similar to §3.A.
 - **Labeling**: >75 "Very Bullish", >60 "Bullish", <40 "Bearish".
 
-*(Audit fix #4: real Reddit/Twitter mention data does exist in this codebase — via Finnhub's `/stock/social-sentiment` endpoint — but it's wired into the separate Social Pulse feature (`lib/social.ts`'s `scanSocialPulse()`), bounded to 5 symbols at a time for latency reasons, not into this scoring pillar. The UI labels for this pillar were relabeled "News Sentiment" accordingly.)*
+*(The UI labels for this pillar reflect "News Sentiment" rather than social media chatter.)*
 
 #### **5. Smart Discovery (Alpha Hunter only — 30% weight; not used by Top Picks)** - *Hidden Gems*
 Bonus points if the stock was "Discovered" by the Smart Scanner (`lib/smart-scanner.ts`) rather than just being on a static watchlist — the single largest weight in the Alpha Hunter formula.
@@ -168,18 +163,10 @@ The "Confidence" % for an option trade is adjusted by RSI:
 
 ---
 
-## 4. Auto-Trading Decisions
+## 4. Automated Paper Trading & Exit Monitoring
 
-The Bot (`/api/auto-trade`) is the execution arm. It autonomously decides when to buy.
+Automated scanning, execution, and position management are handled across `/api/auto-trade`, `/api/forward-test`, `/api/paper-trade`, and `/api/exit-monitor` (all mutation endpoints require Bearer cron/admin auth or a valid session).
 
-### **Entry Criteria** (Must meet ALL)
-1.  **Trend**: Must be **BULLISH** (Price > EMA50 > EMA200).
-2.  **Conviction**: Score must be **> 50**.
-3.  **Excluded**: No Indices (SPY, QQQ) or Inverse ETFs.
-4.  **Portfolio**: Max 4 positions allowed at once.
-
-### **Risk Management**
-- **Position Size**: Fixed **$250** per trade.
-- **Stop Loss**: Hard set at **-10%**.
-- **Take Profit**: Hard set at **+25%**.
-- **Order Type**: Bracket Order (Entry + Profit/Stop exits attached).
+- **Unified Technical Scorer (`lib/backtest/scorer.ts`)**: Shared technical scoring across forward-testing and Alpaca paper-trading engines (`scoreTechnical`), paired with multi-factor conviction scoring (`lib/conviction.ts`) and earnings-zone risk gating (`lib/backtest/earnings-zone.ts`).
+- **Position Sizing & Portfolio Controls (`lib/backtest/alpaca-paper.ts`, `lib/backtest/forward-test.ts`)**: Enforces market-hours gating, broker position reconciliation, cash/buying-power caps, sector concentration caps, and bracket / trailing stop management rather than fixed dollar sizing.
+- **Exit Monitor (`lib/backtest/exit-monitor.ts`)**: Evaluates open positions against stop-loss, trailing high-water mark (regular trading hours), scale-out targets, and broker state reconciliation.

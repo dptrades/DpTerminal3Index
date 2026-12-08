@@ -42,6 +42,15 @@ export async function GET() {
             })
         );
 
+        const hasValidData = results.some(r => r.price > 0);
+        if (!hasValidData) {
+            console.warn('[Market Internals API] All symbols returned 0 — refusing to cache error payload');
+            if (cache) {
+                return NextResponse.json(cache.data);
+            }
+            return NextResponse.json({ error: 'Market internals unavailable' }, { status: 503 });
+        }
+
         const payload = {
             vix: results.find(r => r.symbol === '^VIX'),
             sp500: results.find(r => r.symbol === '^GSPC'),

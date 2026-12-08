@@ -4,22 +4,24 @@ import {
     updatePositionsAndExits,
     runSimulatedMorningScan,
     executeSimulatedManualTrade,
-    PaperPortfolio
 } from '@/lib/paper-trading';
+import { verifyMutationAuth } from '@/lib/api-auth';
+import { validateTicker } from '@/lib/validation';
 
 export const dynamic = 'force-dynamic';
 
 /**
- * GET: Returns simulated portfolio status
+ * GET: Returns simulated portfolio status (read-only)
  */
-export async function GET() {
+export async function GET(request: NextRequest) {
     if (process.env.VERCEL === '1') {
         return NextResponse.json({ error: 'Auto-trade is disabled in the Vercel production app' }, { status: 403 });
     }
+
+    const authError = await verifyMutationAuth(request);
+    if (authError) return authError;
+
     try {
-        // Automatically check if stop-loss or profit-target is hit on reload/fetch
-        await updatePositionsAndExits();
-        
         const portfolio = await loadPaperPortfolio();
 
         return NextResponse.json({
@@ -36,7 +38,7 @@ export async function GET() {
                 currentPrice: p.currentPrice,
                 marketValue: p.qty * p.currentPrice,
                 unrealizedPL: p.qty * (p.currentPrice - p.entryPrice),
-                unrealizedPLPercent: ((p.currentPrice - p.entryPrice) / p.entryPrice) * 100
+                unrealizedPLPercent: p.entryPrice > 0 ? ((p.currentPrice - p.entryPrice) / p.entryPrice) * 100 : 0
             })),
             recentOrders: portfolio.history.map(h => ({
                 id: h.id,
@@ -46,7 +48,7 @@ export async function GET() {
                 status: h.status === 'filled' ? 'filled' : h.status.startsWith('closed') ? 'filled' : 'submitted',
                 filledPrice: h.status.startsWith('closed') ? h.exitPrice : h.entryPrice,
                 createdAt: h.createdAt
-            })).reverse() // Show newest orders first
+            })).reverse()
         });
     } catch (error) {
         console.error('[Auto-Trade API] GET Error:', error);
@@ -57,30 +59,47 @@ export async function GET() {
 /**
  * POST: Triggers automated simulated trades OR manual override orders
  */
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
     if (process.env.VERCEL === '1') {
         return NextResponse.json({ error: 'Auto-trade is disabled in the Vercel production app' }, { status: 403 });
     }
+
+    const authError = await verifyMutationAuth(request);
+    if (authError) return authError;
+
     try {
-        let body: any = {};
+        let body: Record<string, unknown> = {};
         try {
-            body = await request.json();
-        } catch (e) {
+            const parsed = await request.json();
+            if (parsed && typeof parsed === 'object') {
+                body = parsed as Record<string, unknown>;
+            }
+        } catch {
             // No body provided, default to automated scan
         }
 
         // Action routing
         if (body.action === 'manual') {
-            const { symbol, qty, stopLoss, targetProfit } = body;
-            if (!symbol || !qty || qty <= 0) {
+            const symbol = validateTicker(body.symbol);
+            const qty = Number(body.qty);
+            const parsedStop = body.stopLoss !== undefined && body.stopLoss !== '' ? Number(body.stopLoss) : undefined;
+            const parsedTarget = body.targetProfit !== undefined && body.targetProfit !== '' ? Number(body.targetProfit) : undefined;
+
+            if (!symbol || !Number.isInteger(qty) || qty <= 0 || qty > 10000) {
                 return NextResponse.json({ error: 'Invalid manual order parameters' }, { status: 400 });
+            }
+            if (parsedStop !== undefined && (!Number.isFinite(parsedStop) || parsedStop <= 0)) {
+                return NextResponse.json({ error: 'Invalid stopLoss parameter' }, { status: 400 });
+            }
+            if (parsedTarget !== undefined && (!Number.isFinite(parsedTarget) || parsedTarget <= 0)) {
+                return NextResponse.json({ error: 'Invalid targetProfit parameter' }, { status: 400 });
             }
 
             const result = await executeSimulatedManualTrade({
                 symbol,
                 qty,
-                stopLoss: stopLoss ? parseFloat(stopLoss) : undefined,
-                targetProfit: targetProfit ? parseFloat(targetProfit) : undefined
+                stopLoss: parsedStop,
+                targetProfit: parsedTarget,
             });
 
             if (!result.success) {
@@ -120,9 +139,6 @@ export async function POST(request: Request) {
 
     } catch (error) {
         console.error('[Auto-Trade API] POST Error:', error);
-        return NextResponse.json({
-            error: 'Failed to execute simulated trades',
-            details: error instanceof Error ? error.message : 'Unknown error'
-        }, { status: 500 });
+        return NextResponse.json({ error: 'Failed to execute simulated trades' }, { status: 500 });
     }
 }

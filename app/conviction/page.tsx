@@ -1,21 +1,28 @@
 "use client";
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
 import ConvictionCard from '../../components/ConvictionCard';
 import type { ConvictionStock } from '../../types/stock';
-import { Loader2, RefreshCw, X, ChevronRight, Activity } from 'lucide-react';
+import { X, ChevronRight, Activity, Search, Sparkles } from 'lucide-react';
 import { Loading } from '../../components/ui/Loading';
 import { ErrorMessage } from '../../components/ui/ErrorMessage';
 import SectorDetailModal from '../../components/SectorDetailModal';
-import { REFRESH_INTERVALS, getMarketSession, getNextMarketOpen, isMarketActive } from '../../lib/refresh-utils';
-import HeaderSignals from '../../components/HeaderSignals';
-import { OHLCVData } from '@/types/financial';
+import {
+    REFRESH_INTERVALS,
+    getNextMarketOpen,
+    isCacheStaleBy930AM,
+    isCacheStaleOffHours,
+    isMarketActive,
+} from '../../lib/refresh-utils';
 import RefreshClock from '@/components/RefreshClock';
+import DataFreshnessBadge, { FreshnessStatus, readFreshnessHeaders } from '@/components/DataFreshnessBadge';
 
 const CACHE_KEY = 'alpha_hunter_results';
 const CACHE_DURATION = REFRESH_INTERVALS.WIDGETS;
+
+type AlphaSortOption = 'score' | 'technical' | 'volumeDiff' | 'change24h';
 
 export default function ConvictionPage() {
     const router = useRouter();
@@ -28,39 +35,34 @@ export default function ConvictionPage() {
     const [stocks, setStocks] = useState<ConvictionStock[]>([]);
     const [loading, setLoading] = useState(true);
     const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
-    const [countdown, setCountdown] = useState(900); // 15m
+    const [freshness, setFreshness] = useState<FreshnessStatus>('CACHED');
+    const [dataSource, setDataSource] = useState<string | null>(null);
     const [error, setError] = useState('');
     const [showLogic, setShowLogic] = useState(false);
-    const [selectedSector, setSelectedSector] = useState<any>(null);
+    const [selectedSectorModal, setSelectedSectorModal] = useState<any>(null);
     const [optionFilter, setOptionFilter] = useState<'ALL' | 'CALL' | 'PUT'>('ALL');
+    const [discoveredOnly, setDiscoveredOnly] = useState(false);
+    const [searchQuery, setSearchQuery] = useState('');
+    const [sectorFilter, setSectorFilter] = useState('ALL');
+    const [sortBy, setSortBy] = useState<AlphaSortOption>('score');
 
-    // Persistence: Load sidebar state on mount
-    useEffect(() => {
-        const saved = localStorage.getItem('sidebarExpanded');
-        if (saved !== null) {
-            setIsSidebarOpen(saved === 'true');
-        }
-
-        fetchConviction();
-    }, []);
-
-    // Persistence: Save sidebar state on change
-    useEffect(() => {
-        localStorage.setItem('sidebarExpanded', isSidebarOpen.toString());
-    }, [isSidebarOpen]);
-
-    const fetchConviction = async (forceRefresh = false) => {
-        // 1. Check Cache first unless forceRefresh is true
+    const fetchConviction = useCallback(async (forceRefresh = false) => {
         if (!forceRefresh) {
             const cached = localStorage.getItem(CACHE_KEY);
             if (cached) {
                 try {
-                    const { data, timestamp } = JSON.parse(cached);
+                    const { data, timestamp, freshness: cachedFreshness, source: cachedSource } = JSON.parse(cached);
                     const age = Date.now() - timestamp;
-                    if (age < CACHE_DURATION) {
-                        console.log(`🚀 Using cached Alpha Hunter results (${Math.round(age / 1000)}s old)`);
+                    const marketActive = isMarketActive();
+                    const freshEnough = marketActive
+                        ? age < CACHE_DURATION && !isCacheStaleBy930AM(timestamp)
+                        : !isCacheStaleOffHours(timestamp);
+
+                    if (Array.isArray(data) && freshEnough) {
                         setStocks(data);
                         setLastUpdated(new Date(timestamp));
+                        if (cachedFreshness) setFreshness(cachedFreshness);
+                        if (cachedSource) setDataSource(cachedSource);
                         setLoading(false);
                         return;
                     }
@@ -70,27 +72,26 @@ export default function ConvictionPage() {
             }
         }
 
-        if (forceRefresh) {
-            setStocks([]); // Clear current results to show loading state
-        }
-
         setLoading(true);
         setError('');
         try {
             const url = forceRefresh ? '/api/alpha-hunter?refresh=true' : '/api/alpha-hunter';
             const res = await fetch(url);
-            if (!res.ok) throw new Error('Failed to fetch data');
+            if (!res.ok) throw new Error(`Failed to fetch data (${res.status})`);
 
+            const meta = readFreshnessHeaders(res);
             const data = await res.json();
             if (Array.isArray(data)) {
                 setStocks(data);
-                const now = new Date();
-                setLastUpdated(now);
+                setLastUpdated(meta.updatedAt);
+                setFreshness(meta.freshness);
+                setDataSource(meta.source);
 
-                // 2. Save to Cache
                 localStorage.setItem(CACHE_KEY, JSON.stringify({
                     data,
-                    timestamp: now.getTime()
+                    timestamp: meta.updatedAt.getTime(),
+                    freshness: meta.freshness,
+                    source: meta.source,
                 }));
 
                 if (data.length === 0) setError('No live setups found at this time. Refresh to try again.');
@@ -103,36 +104,84 @@ export default function ConvictionPage() {
         } finally {
             setLoading(false);
         }
-    };
-
-
-    // Set up 15-minute auto-refresh during market hours
-    useEffect(() => {
-        // Timer for the visual clock
-        const tick = setInterval(() => {
-            if (isMarketActive() && !document.hidden) {
-                setCountdown(prev => {
-                    if (prev <= 1) {
-                        console.log("🕒 Auto-refreshing Alpha Hunter market hours...");
-                        fetchConviction(true);
-                        return 900;
-                    }
-                    return prev - 1;
-                });
-            }
-        }, 1000);
-
-        return () => clearInterval(tick);
     }, []);
 
-    const handleSelect = (symbol: string) => {
-        router.push(`/?symbol=${symbol}`);
+    // Persistence: Load sidebar state on mount & trigger initial scan
+    useEffect(() => {
+        const t = setTimeout(() => {
+            const saved = localStorage.getItem('sidebarExpanded');
+            if (saved !== null) {
+                setIsSidebarOpen(saved === 'true');
+            }
+            fetchConviction(false);
+        }, 0);
+        return () => clearTimeout(t);
+    }, [fetchConviction]);
+
+    // Persistence: Save sidebar state on change
+    useEffect(() => {
+        localStorage.setItem('sidebarExpanded', isSidebarOpen.toString());
+    }, [isSidebarOpen]);
+
+    const handleSelect = (sym: string) => {
+        router.push(`/?symbol=${sym}`);
     };
 
-    const filteredStocks = stocks.filter(stock => {
-        if (optionFilter === 'ALL') return true;
-        return stock.suggestedOption?.type === optionFilter;
-    });
+    const counts = useMemo(() => {
+        let call = 0;
+        let put = 0;
+        let discovered = 0;
+        for (const s of stocks) {
+            if (s.suggestedOption?.type === 'CALL') call++;
+            else if (s.suggestedOption?.type === 'PUT') put++;
+            if (s.discoverySource) discovered++;
+        }
+        return { all: stocks.length, call, put, discovered };
+    }, [stocks]);
+
+    const sectors = useMemo(() => {
+        const set = new Set<string>();
+        for (const s of stocks) {
+            if (s.sector) set.add(s.sector);
+        }
+        return Array.from(set).sort((a, b) => a.localeCompare(b));
+    }, [stocks]);
+
+    const vixLevel = stocks[0]?.vixLevel;
+    const vixRegime = stocks[0]?.vixRegime;
+
+    const filteredStocks = useMemo(() => {
+        const q = searchQuery.trim().toLowerCase();
+        const list = stocks.filter((stock) => {
+            if (optionFilter !== 'ALL' && stock.suggestedOption?.type !== optionFilter) return false;
+            if (discoveredOnly && !stock.discoverySource) return false;
+            if (sectorFilter !== 'ALL' && (stock.sector || 'Other') !== sectorFilter) return false;
+            if (q) {
+                const symMatch = stock.symbol.toLowerCase().includes(q);
+                const nameMatch = (stock.name || '').toLowerCase().includes(q);
+                if (!symMatch && !nameMatch) return false;
+            }
+            return true;
+        });
+
+        return [...list].sort((a, b) => {
+            if (sortBy === 'technical') return b.technicalScore - a.technicalScore;
+            if (sortBy === 'volumeDiff') return (b.volumeDiff ?? -Infinity) - (a.volumeDiff ?? -Infinity);
+            if (sortBy === 'change24h') return b.change24h - a.change24h;
+            return b.score - a.score;
+        });
+    }, [stocks, optionFilter, discoveredOnly, sectorFilter, searchQuery, sortBy]);
+
+    const hasActiveFilters =
+        optionFilter !== 'ALL' || discoveredOnly || sectorFilter !== 'ALL' || searchQuery.trim() !== '' || sortBy !== 'score';
+
+    const clearFilters = () => {
+        setOptionFilter('ALL');
+        setDiscoveredOnly(false);
+        setSectorFilter('ALL');
+        setSearchQuery('');
+        setSortBy('score');
+    };
 
     return (
         <div className="flex h-screen bg-gray-900 text-white font-sans overflow-hidden">
@@ -150,7 +199,7 @@ export default function ConvictionPage() {
                     interval="1d" setInterval={() => { }}
                     data={[]} loading={false} stats={null} sentimentScore={50}
                     onSectorClick={(sector) => {
-                        setSelectedSector(sector);
+                        setSelectedSectorModal(sector);
                         if (window.innerWidth < 768) {
                             setIsSidebarOpen(false);
                         }
@@ -171,7 +220,7 @@ export default function ConvictionPage() {
 
                 <div className="flex-1 p-4 lg:p-8 overflow-y-auto transition-all duration-300">
                     <header className="flex flex-col xl:flex-row xl:items-end justify-between mb-8 gap-4">
-                        <div>
+                        <div className="w-full xl:w-auto">
                             <div className="flex items-center gap-4">
                                 <h1 className="text-4xl font-bold tracking-tighter text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-emerald-400">
                                     Alpha Hunter
@@ -183,52 +232,103 @@ export default function ConvictionPage() {
                                     (How did I do that?)
                                 </button>
                             </div>
-                            <div className="flex items-center gap-3 mt-2">
-                                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/10 text-blue-400 border border-blue-500/20 uppercase tracking-wider">
-                                    Source: Multi-Data AI
-                                </span>
-                                {lastUpdated && (
-                                    <span className="text-[10px] text-gray-300 font-mono">
-                                        Last Scan: {lastUpdated.toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                            <div className="mt-2 flex items-center gap-2 flex-wrap">
+                                <DataFreshnessBadge
+                                    updatedAt={lastUpdated}
+                                    freshness={freshness}
+                                    source={dataSource}
+                                    onRefresh={() => fetchConviction(true)}
+                                    refreshing={loading}
+                                />
+                                {vixRegime && (
+                                    <span className="px-2.5 py-1 rounded-full bg-purple-500/10 border border-purple-500/25 text-[10px] font-mono font-bold text-purple-300">
+                                        {vixLevel != null ? `VIX ${vixLevel.toFixed(1)} · ` : ''}{vixRegime}
                                     </span>
                                 )}
                             </div>
-                            <p className="text-sm text-gray-100 mt-2 max-w-2xl">
-                                Scans for high-probability setups with Smart Discovery.
+                            <p className="text-sm text-gray-200 mt-2 max-w-2xl">
+                                Broad equity &amp; momentum scanner pairing Smart Discovery (volume spikes, top gainers &amp; breakdowns) with directional option plays.
                             </p>
 
-                            {/* Filter Buttons */}
-                            <div className="flex items-center gap-2 mt-4">
-                                <button 
+                            {/* Filter & Search Bar */}
+                            <div className="flex flex-wrap items-center gap-2 mt-4">
+                                <button
                                     onClick={() => setOptionFilter('ALL')}
-                                    className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-colors ${optionFilter === 'ALL' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-white'}`}
+                                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${optionFilter === 'ALL' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700 hover:text-white'}`}
                                 >
-                                    ALL
+                                    ALL ({counts.all})
                                 </button>
-                                <button 
+                                <button
                                     onClick={() => setOptionFilter('CALL')}
-                                    className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-colors ${optionFilter === 'CALL' ? 'bg-green-600 text-white' : 'bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-white'}`}
+                                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${optionFilter === 'CALL' ? 'bg-emerald-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700 hover:text-white'}`}
                                 >
-                                    CALLS
+                                    CALLS ({counts.call})
                                 </button>
-                                <button 
+                                <button
                                     onClick={() => setOptionFilter('PUT')}
-                                    className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-colors ${optionFilter === 'PUT' ? 'bg-red-600 text-white' : 'bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-white'}`}
+                                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${optionFilter === 'PUT' ? 'bg-rose-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700 hover:text-white'}`}
                                 >
-                                    PUTS
+                                    PUTS ({counts.put})
                                 </button>
+                                <button
+                                    onClick={() => setDiscoveredOnly((v) => !v)}
+                                    className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors border ${
+                                        discoveredOnly
+                                            ? 'bg-orange-500/20 text-orange-300 border-orange-500/50'
+                                            : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700 hover:text-white'
+                                    }`}
+                                >
+                                    <Sparkles className="w-3.5 h-3.5" />
+                                    Discovered ({counts.discovered})
+                                </button>
+
+                                <div className="relative">
+                                    <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                    <input
+                                        type="text"
+                                        value={searchQuery}
+                                        onChange={(e) => setSearchQuery(e.target.value)}
+                                        placeholder="Search ticker..."
+                                        aria-label="Search ticker or company"
+                                        className="bg-gray-800 border border-gray-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-gray-400 focus:outline-none focus:border-blue-500 w-36 sm:w-44"
+                                    />
+                                </div>
+
+                                <select
+                                    value={sectorFilter}
+                                    onChange={(e) => setSectorFilter(e.target.value)}
+                                    aria-label="Filter by sector"
+                                    className="bg-gray-800 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500"
+                                >
+                                    <option value="ALL">All Sectors</option>
+                                    {sectors.map((sec) => (
+                                        <option key={sec} value={sec}>{sec}</option>
+                                    ))}
+                                </select>
+
+                                <select
+                                    value={sortBy}
+                                    onChange={(e) => setSortBy(e.target.value as AlphaSortOption)}
+                                    aria-label="Sort results by"
+                                    className="bg-gray-800 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500"
+                                >
+                                    <option value="score">Sort: Alpha Score</option>
+                                    <option value="technical">Sort: Technicals</option>
+                                    <option value="volumeDiff">Sort: Volume Surge</option>
+                                    <option value="change24h">Sort: 24h Change</option>
+                                </select>
                             </div>
                         </div>
 
-                        <div className="flex flex-col items-start xl:items-end gap-2">
-                             <RefreshClock countdown={countdown} total={900} label="Next Scan" size="sm" color="#3B82F6" />
+                        <div className="flex flex-col items-start xl:items-end gap-2 shrink-0">
+                            <RefreshClock total={REFRESH_INTERVALS.WIDGETS / 1000} label="Next Scan" size="sm" color="#3B82F6" isActive={isMarketActive} onComplete={() => fetchConviction(true)} resetKey={lastUpdated?.getTime() || 0} />
                             {isMarketActive() ? (
                                 <div className="flex items-center gap-2 px-3 py-1.5 bg-blue-500/10 border border-blue-500/20 rounded-lg text-[10px] text-blue-400 font-bold uppercase tracking-wider animate-pulse">
                                     <Activity className="w-3 h-3" />
                                     Live Matrix Active
                                 </div>
                             ) : (
-                                <div className="flex flex-col items-end gap-1">
+                                <div className="flex flex-col items-start xl:items-end gap-1">
                                     <div className="flex items-center gap-2 px-3 py-1.5 bg-gray-800/80 border border-gray-700/50 rounded-lg text-[10px] text-gray-400 font-bold uppercase tracking-wider">
                                         Market Closed • Displaying Last Analysis
                                     </div>
@@ -252,7 +352,24 @@ export default function ConvictionPage() {
 
                     {loading && stocks.length === 0 ? (
                         <div className="h-96">
-                            <Loading message="Crunching billions of data points..." />
+                            <Loading message="Scanning Equities & Smart Discovery..." />
+                        </div>
+                    ) : filteredStocks.length === 0 ? (
+                        <div className="flex flex-col items-center justify-center h-64 bg-gray-800/40 border border-gray-800 rounded-xl p-6 text-center">
+                            <p className="text-sm font-semibold text-gray-200">
+                                No Alpha Hunter setups match your current filters.
+                            </p>
+                            <p className="text-xs text-gray-400 mt-1">
+                                Try switching back to ALL or clearing your discovery/sector/ticker filters.
+                            </p>
+                            {hasActiveFilters && (
+                                <button
+                                    onClick={clearFilters}
+                                    className="mt-4 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-bold text-white transition-colors"
+                                >
+                                    Clear Filters
+                                </button>
+                            )}
                         </div>
                     ) : (
                         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pb-12">
@@ -266,7 +383,7 @@ export default function ConvictionPage() {
                         </div>
                     )}
 
-                    {/* Alpha Hunter Logic Modal (same as before) */}
+                    {/* Alpha Hunter Logic Modal */}
                     {showLogic && (
                         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
                             <div className="absolute inset-0 bg-black/80 backdrop-blur-md" onClick={() => setShowLogic(false)} />
@@ -276,7 +393,7 @@ export default function ConvictionPage() {
                                     <div className="flex justify-between items-start mb-6">
                                         <div>
                                             <h2 className="text-2xl font-bold text-white mb-1">Alpha Hunter Scoring Logic</h2>
-                                            <p className="text-gray-200 text-sm">How we calculate the high-conviction scores</p>
+                                            <p className="text-gray-200 text-sm">How directional scores and Smart Discovery boosts work</p>
                                         </div>
                                         <button
                                             onClick={() => setShowLogic(false)}
@@ -285,51 +402,45 @@ export default function ConvictionPage() {
                                             <X className="w-5 h-5" />
                                         </button>
                                     </div>
-                                    <div className="space-y-6">
+                                    <div className="space-y-4">
+                                        <p className="text-gray-100 text-sm leading-relaxed">
+                                            Base scores are normalized across all four pillars (100% total) using dynamic <strong>VIX-regime weights</strong> and directional <strong>CALL &amp; PUT</strong> scoring, then boosted by up to <strong>+15 points</strong> for Smart Discovery movers and adjusted for upcoming <strong>earnings risk</strong> (-12 within 7d / -5 within 14d).
+                                        </p>
                                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                             <div className="p-4 rounded-xl bg-blue-500/10 border border-blue-500/20">
                                                 <div className="flex items-center gap-2 mb-2">
                                                     <div className="w-2 h-2 rounded-full bg-blue-400 shadow-[0_0_8px_rgba(96,165,250,0.8)]" />
-                                                    <span className="font-bold text-blue-400 text-sm">Technical Score (25%)</span>
+                                                    <span className="font-bold text-blue-400 text-sm">Technical Confluence</span>
                                                 </div>
                                                 <p className="text-sm text-gray-100 leading-relaxed">
-                                                    Evaluates Trend alignment, RSI momentum, MACD, and Bollinger Bands.
+                                                    Scores trend structure, RSI momentum/divergence, MACD, Bollinger Bands, relative strength vs SPY, and 20-day volume surges for both CALL and PUT trends.
                                                 </p>
                                             </div>
                                             <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20">
                                                 <div className="flex items-center gap-2 mb-2">
                                                     <div className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
-                                                    <span className="font-bold text-emerald-400 text-sm">Fundamentals & Growth (20%)</span>
+                                                    <span className="font-bold text-emerald-400 text-sm">Fundamentals &amp; Growth</span>
                                                 </div>
                                                 <p className="text-sm text-gray-100 leading-relaxed">
-                                                    Revenue Growth, Profit Margins, and healthy P/E ratios.
+                                                    Evaluates Revenue Growth, Profit &amp; FCF Margins, EPS growth, P/E valuation, and leverage ratios.
                                                 </p>
                                             </div>
                                             <div className="p-4 rounded-xl bg-yellow-500/10 border border-yellow-500/20">
                                                 <div className="flex items-center gap-2 mb-2">
                                                     <div className="w-2 h-2 rounded-full bg-yellow-400 shadow-[0_0_8px_rgba(250,204,21,0.8)]" />
-                                                    <span className="font-bold text-yellow-400 text-sm">Analyst Rating (10%)</span>
+                                                    <span className="font-bold text-yellow-400 text-sm">Analyst &amp; News Sentiment</span>
                                                 </div>
                                                 <p className="text-sm text-gray-100 leading-relaxed">
-                                                    Wall Street analyst ratings and upside sentiment.
-                                                </p>
-                                            </div>
-                                            <div className="p-4 rounded-xl bg-purple-500/10 border border-purple-500/20">
-                                                <div className="flex items-center gap-2 mb-2">
-                                                    <div className="w-2 h-2 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.8)]" />
-                                                    <span className="font-bold text-purple-400 text-sm">News Sentiment (15%)</span>
-                                                </div>
-                                                <p className="text-sm text-gray-100 leading-relaxed">
-                                                    NLP scan of recent news headlines — not live social-platform data. See Social Pulse for real Reddit/Twitter mention tracking.
+                                                    Combines Wall Street ratings, target upside, and recent EPS surprises with Yahoo Finance + Finnhub NLP headline sentiment.
                                                 </p>
                                             </div>
                                             <div className="p-4 rounded-xl bg-orange-500/10 border border-orange-500/20">
                                                 <div className="flex items-center gap-2 mb-2">
                                                     <div className="w-2 h-2 rounded-full bg-orange-400 shadow-[0_0_8px_rgba(251,146,60,0.8)]" />
-                                                    <span className="font-bold text-orange-400 text-sm">Smart Discovery (30%)</span>
+                                                    <span className="font-bold text-orange-400 text-sm">Smart Discovery (+15 Boost)</span>
                                                 </div>
                                                 <p className="text-sm text-gray-100 leading-relaxed">
-                                                    The single largest weight: a bonus for stocks the Smart Scanner actively surfaced (unusual volume, news catalysts, breakouts) rather than ones found only on a static watchlist.
+                                                    Prioritizes liquid stocks (&ge;$5, &ge;500k vol) breaking out on unusual volume, +5% gainers, or -5% breakdowns without penalizing baseline watchlist leaders.
                                                 </p>
                                             </div>
                                         </div>
@@ -344,8 +455,8 @@ export default function ConvictionPage() {
                 </div>
 
                 <SectorDetailModal
-                    sector={selectedSector}
-                    onClose={() => setSelectedSector(null)}
+                    sector={selectedSectorModal}
+                    onClose={() => setSelectedSectorModal(null)}
                     onSelectStock={(s) => router.push(`/?symbol=${s}`)}
                 />
             </main>

@@ -46,63 +46,58 @@ export function detectEarningsDates(bars: BacktestBar[]): string[] {
 }
 
 /**
- * Projects the next likely earnings date based on past detected earnings.
- * Uses the quarterly cadence (~90 days) from the most recent detected date.
+ * Projects the next likely earnings date strictly from PAST detected earnings
+ * (t <= currentDate) using modular 90-day quarterly cadence — zero look-ahead.
  */
 function getNextEarningsEstimate(detectedDates: string[], currentDate: string): number {
     if (detectedDates.length === 0) return 999;
 
-    const current = new Date(currentDate).getTime();
+    const DAY_MS = 24 * 3600 * 1000;
+    const current = new Date(`${currentDate}T00:00:00Z`).getTime();
 
-    // Find the most recent detected earnings before or on currentDate
+    // Only inspect dates strictly <= currentDate (point-in-time safe)
     let lastEarnings: string | null = null;
-    let nextEarnings: string | null = null;
-
     for (const d of detectedDates) {
-        const t = new Date(d).getTime();
+        const t = new Date(`${d}T00:00:00Z`).getTime();
         if (t <= current) {
             lastEarnings = d;
-        } else if (!nextEarnings) {
-            nextEarnings = d;
         }
     }
 
-    // If we have a known future earnings date in our data
-    if (nextEarnings) {
-        return Math.ceil((new Date(nextEarnings).getTime() - current) / (1000 * 3600 * 24));
+    if (!lastEarnings) return 999;
+
+    // Advance modularly by 90-day quarters until projected >= current so daysUntil never locks at 0
+    let projected = new Date(`${lastEarnings}T00:00:00Z`).getTime() + (90 * DAY_MS);
+    while (projected < current) {
+        projected += 90 * DAY_MS;
     }
 
-    // Otherwise project from last known + 90 days
-    if (lastEarnings) {
-        const projected = new Date(lastEarnings).getTime() + (90 * 24 * 3600 * 1000);
-        const daysUntil = Math.ceil((projected - current) / (1000 * 3600 * 24));
-        return Math.max(0, daysUntil);
-    }
-
-    return 999;
+    return Math.ceil((projected - current) / DAY_MS);
 }
 
 /**
- * Checks if the stock had a >5% move on its most recent earnings
- * (for post-earnings drift detection).
+ * Checks if the stock had a positive >=5% move on its most recent past earnings
+ * (for bullish long post-earnings drift detection).
  */
 function getPostEarningsDrift(bars: BacktestBar[], detectedDates: string[], currentDate: string): { isDrift: boolean; movePct: number } {
-    const current = new Date(currentDate).getTime();
+    const DAY_MS = 24 * 3600 * 1000;
+    const current = new Date(`${currentDate}T00:00:00Z`).getTime();
 
     for (let i = detectedDates.length - 1; i >= 0; i--) {
         const eDate = detectedDates[i];
-        const eTime = new Date(eDate).getTime();
-        const daysSince = (current - eTime) / (1000 * 3600 * 24);
+        const eTime = new Date(`${eDate}T00:00:00Z`).getTime();
+        const daysSince = (current - eTime) / DAY_MS;
+
+        if (daysSince < 0) continue; // Ignore future dates
 
         if (daysSince >= 1 && daysSince <= 3) {
-            // Find the earnings bar and the bar before it
-            const eBar = bars.find(b => b.date === eDate);
             const eIdx = bars.findIndex(b => b.date === eDate);
-            if (eBar && eIdx > 0) {
+            if (eIdx > 0) {
+                const eBar = bars[eIdx];
                 const prevBar = bars[eIdx - 1];
-                const movePct = Math.abs((eBar.close - prevBar.close) / prevBar.close) * 100;
-                if (movePct >= 5) {
-                    return { isDrift: true, movePct };
+                const signedMovePct = prevBar.close > 0 ? ((eBar.close - prevBar.close) / prevBar.close) * 100 : 0;
+                if (signedMovePct >= 5) {
+                    return { isDrift: true, movePct: signedMovePct };
                 }
             }
             break;

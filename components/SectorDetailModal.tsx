@@ -56,22 +56,38 @@ export default function SectorDetailModal({ sector, onClose, onSelectStock }: Pr
     useEffect(() => {
         if (!sector) return;
 
-        setConvictionStocks([]);
-        setConvictionError(false);
-        setLoadingConviction(true);
-
+        const controller = new AbortController();
         const sectorSymbols = new Set(sector.stocks.map(s => s.symbol));
 
-        fetch('/api/conviction?all=true')
-            .then(r => r.json())
+        const resetTimer = setTimeout(() => {
+            setConvictionStocks([]);
+            setConvictionError(false);
+            setLoadingConviction(true);
+        }, 0);
+
+        fetch('/api/conviction?all=true', { signal: controller.signal })
+            .then(r => {
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                return r.json();
+            })
             .then((all: ConvictionStock[]) => {
-                // Filter to just this sector's stocks
-                const filtered = all.filter(s => sectorSymbols.has(s.symbol));
+                if (controller.signal.aborted) return;
+                const filtered = Array.isArray(all) ? all.filter(s => sectorSymbols.has(s.symbol)) : [];
                 setConvictionStocks(filtered);
             })
-            .catch(() => setConvictionError(true))
-            .finally(() => setLoadingConviction(false));
-    }, [sector?.name]); // re-fetch only when sector changes
+            .catch((e: unknown) => {
+                if ((e as Error)?.name === 'AbortError') return;
+                setConvictionError(true);
+            })
+            .finally(() => {
+                if (!controller.signal.aborted) setLoadingConviction(false);
+            });
+
+        return () => {
+            clearTimeout(resetTimer);
+            controller.abort();
+        };
+    }, [sector]); // re-fetch only when sector changes
 
     if (!sector) return null;
 
@@ -222,7 +238,7 @@ export default function SectorDetailModal({ sector, onClose, onSelectStock }: Pr
                         </div>
 
                         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-                            {sector.stocks.sort((a, b) => a.symbol.localeCompare(b.symbol)).map(stock => (
+                            {[...sector.stocks].sort((a, b) => a.symbol.localeCompare(b.symbol)).map(stock => (
                                 <button
                                     key={`all-${stock.symbol}`}
                                     onClick={() => { onSelectStock(stock.symbol); onClose(); }}

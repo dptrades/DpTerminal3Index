@@ -59,3 +59,13 @@ data/users.csv
 user/users.csv
 data/paper_trading.json
 data/logs/
+
+# runtime caches & local artifacts
+data/alpha_hunter_cache.json
+data/conviction_cache.json
+data/terminal_cache.json
+data/terminal_history.json
+data/triggered_alerts.json
+data/dashboard_analysis.html
+data/signal_scorecard.json
+_review_backup/

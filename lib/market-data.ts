@@ -5,9 +5,9 @@ import { calculateIndicators, calculateConfluenceScore } from './indicators';
 import { ConvictionStock } from '../types/stock';
 import { publicClient } from './public-api';
 import { schwabClient } from './schwab';
-import { calculateGammaSqueezeProbability } from './options';
+import { calculateGammaSqueezeProbability, fetchOptionChainPrimary } from './options';
 import { finnhubClient } from './finnhub';
-import { getMarketSession, isCacheStaleBy930AM } from './refresh-utils';
+import { getMarketSession, isCacheStaleBy930AM, isCacheStaleOffHours } from './refresh-utils';
 
 const yahooFinance = new YahooFinance();
 
@@ -26,6 +26,8 @@ if (!global._mtaCacheV2) global._mtaCacheV2 = new Map();
 
 const MTA_TTL_MARKET = 15 * 60 * 1000;     // 15 minutes
 const MTA_TTL_OFFHRS = 15 * 60 * 1000;     // 15 minutes
+const MTA_REFRESH_COOLDOWN_MS = 2 * 60 * 1000; // 2-minute cooldown on forced refresh
+const inFlightMta = new Map<string, Promise<MultiTimeframeAnalysis | null>>();
 
 
 export interface TimeframeData {
@@ -219,51 +221,18 @@ async function fetchAggregatedYahoo1H(symbol: string, limit: number): Promise<OH
     }
 }
 
-// 2. Multi-Level Timeframe Fallback Strategy
+// 2. Multi-Level Timeframe Fallback Strategy: Alpaca → Schwab → Finnhub → Yahoo
 async function fetchHistoricalData(symbol: string, alpacaTf: string, yahooTf: string, limit: number, schwabConfig?: any) {
-    // Tier 1: Schwab Professional
-    if (schwabClient.isConfigured() && schwabConfig) {
-        try {
-            const bars = await schwabClient.getPriceHistory(
-                symbol,
-                schwabConfig.periodType,
-                schwabConfig.period,
-                schwabConfig.frequencyType,
-                schwabConfig.frequency
-            );
-            if (bars && bars.length > 0) {
-                // Staleness guard: unlike Tier 2/3 below, this tier previously had NO
-                // freshness check at all, so a frozen/cached Schwab response (observed:
-                // bars over a week old, silently served as "current") would be returned
-                // unconditionally and corrupt currentPrice/headerPrice/EMA/RSI downstream.
-                // Threshold is generous enough to survive a normal long weekend
-                // (Fri close → Tue open is ~88h) but still rejects genuinely frozen data.
-                const lastBarTime = bars[bars.length - 1].time;
-                const staleHours = (Date.now() - lastBarTime) / (1000 * 60 * 60);
-                const maxStaleHours = (schwabConfig.frequencyType === 'daily') ? 100
-                    : (schwabConfig.frequencyType === 'weekly') ? 24 * 14
-                    : 100; // intraday Schwab pulls are also daily-bucketed in this app's usage today
-
-                if (staleHours > maxStaleHours) {
-                    console.warn(`[Waterfall] Schwab bars for ${symbol} are ${staleHours.toFixed(1)}h stale (max ${maxStaleHours}h). Rejecting, falling to Alpaca...`);
-                } else {
-                    return { bars: bars.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume })), source: 'Schwab Professional' };
-                }
-            }
-        } catch (e) {
-            console.warn(`[Waterfall] Schwab historical failed for ${symbol}, falling to Alpaca...`);
-        }
-    }
-
-    // Tier 2: Alpaca (HF Real-time)
+    // Tier 1: Alpaca (HF Real-time Primary)
     try {
         const bars = await fetchAlpacaBars(symbol, alpacaTf as any, limit);
         if (bars && bars.length > 0) {
             const isIndex = ['SPY', 'QQQ', 'IWM', '^GSPC', '^NDX', '^DJI'].includes(symbol.toUpperCase());
+            const isIntraday = alpacaTf === '15Min' || alpacaTf === '1Hour';
             const lastBarTime = new Date(bars[bars.length - 1].t).getTime();
             const staleHours = (Date.now() - lastBarTime) / (1000 * 60 * 60);
 
-            if (isIndex && staleHours > 1) {
+            if (isIndex && isIntraday && getMarketSession() === 'REG' && staleHours > 1) {
                 console.warn(`[Waterfall] Alpaca bars for ${symbol} are ${staleHours.toFixed(1)}h stale. Rejecting for HF tiers.`);
                 // Fall through to next tier
             } else {
@@ -277,7 +246,35 @@ async function fetchHistoricalData(symbol: string, alpacaTf: string, yahooTf: st
             }
         }
     } catch (e) {
-        console.warn(`[Waterfall] Alpaca failed for ${symbol}, falling to Finnhub...`);
+        console.warn(`[Waterfall] Alpaca failed for ${symbol}, falling to Schwab...`);
+    }
+
+    // Tier 2: Schwab Professional (Fallback)
+    if (schwabClient.isConfigured() && schwabConfig) {
+        try {
+            const bars = await schwabClient.getPriceHistory(
+                symbol,
+                schwabConfig.periodType,
+                schwabConfig.period,
+                schwabConfig.frequencyType,
+                schwabConfig.frequency
+            );
+            if (bars && bars.length > 0) {
+                const lastBarTime = bars[bars.length - 1].time;
+                const staleHours = (Date.now() - lastBarTime) / (1000 * 60 * 60);
+                const maxStaleHours = (schwabConfig.frequencyType === 'daily') ? 100
+                    : (schwabConfig.frequencyType === 'weekly') ? 24 * 14
+                    : 100;
+
+                if (staleHours > maxStaleHours) {
+                    console.warn(`[Waterfall] Schwab bars for ${symbol} are ${staleHours.toFixed(1)}h stale (max ${maxStaleHours}h). Rejecting, falling to Finnhub...`);
+                } else {
+                    return { bars: bars.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume })), source: 'Schwab Professional' };
+                }
+            }
+        } catch (e) {
+            console.warn(`[Waterfall] Schwab historical failed for ${symbol}, falling to Finnhub...`);
+        }
     }
 
     // Tier 3: Finnhub (HF Candles)
@@ -296,10 +293,11 @@ async function fetchHistoricalData(symbol: string, alpacaTf: string, yahooTf: st
             const data = await finnhubClient.getCandles(symbol, res as any, fromSec, nowSec);
             if (data && data.s === 'ok') {
                 const isIndex = ['SPY', 'QQQ', 'IWM', '^GSPC', '^NDX', '^DJI'].includes(symbol.toUpperCase());
+                const isIntraday = alpacaTf === '15Min' || alpacaTf === '1Hour';
                 const lastBarTime = data.t[data.t.length - 1] * 1000;
                 const staleHours = (Date.now() - lastBarTime) / (1000 * 60 * 60);
 
-                if (isIndex && staleHours > 1) {
+                if (isIndex && isIntraday && getMarketSession() === 'REG' && staleHours > 1) {
                     console.warn(`[Waterfall] Finnhub bars for ${symbol} are ${staleHours.toFixed(1)}h stale. Rejecting for HF tiers.`);
                 } else {
                     const bars = data.t.map((t: number, i: number) => ({
@@ -341,7 +339,7 @@ async function fetchHistoricalData(symbol: string, alpacaTf: string, yahooTf: st
             }
         }
 
-        let daysBack = (yahooTf === '1d') ? 365 * 3 : (yahooTf === '1wk') ? 365 * 10 : (yahooTf === '60m') ? 120 : (yahooTf === '5m') ? 20 : 45;
+        const daysBack = (yahooTf === '1d') ? 365 * 3 : (yahooTf === '1wk') ? 365 * 10 : (yahooTf === '60m') ? 120 : (yahooTf === '5m') ? 20 : 45;
         const period1 = new Date(now.getTime() - daysBack * 24 * 60 * 60 * 1000);
         const result = await yahooFinance.chart(symbol, { period1, interval: yahooTf as any });
         if (result && result.quotes) {
@@ -414,11 +412,8 @@ async function _fetchMtaUncached(symbol: string): Promise<MultiTimeframeAnalysis
         fetchHistoricalData(symbol, dailyConfig.alpaca, dailyConfig.yahoo, dailyConfig.bars, dailyConfig.schwab),
         fetchLivePrice(symbol),
         finnhubClient.getBasicFinancials(symbol).catch(() => null),
-        // Pre-fetch the options chain once — shared between gammaSqueeze and PCR (no double fetch)
-        (schwabClient.isConfigured()
-            ? schwabClient.getOptionChainNormalized(symbol).catch(() => null)
-            : Promise.resolve(null)
-        ).then(chain => chain ?? publicClient.getOptionChain(symbol).catch(() => null))
+        // Pre-fetch the options chain once (Public.com primary → Schwab fallback)
+        fetchOptionChainPrimary(symbol).catch(() => null)
     ]);
 
     dailyData = dailyResult.bars;
@@ -526,141 +521,36 @@ async function _fetchMtaUncached(symbol: string): Promise<MultiTimeframeAnalysis
         }
 
         if (data && data.length > 0) {
-            // ─── HYBRID SYNC & STITCH ───
+            // ─── CLEAN LIVE PRICE STITCH ───
+            // Never discard real historical bars or fabricate synthetic/random-walk candles.
             const lastBar = data[data.length - 1];
             const now = Date.now();
             const timeframeMs = (tf === '1h') ? 60 * 60 * 1000 : (tf === '1w') ? 7 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
-            const hoursDiff = (now - lastBar.time) / (1000 * 60 * 60);
-            let priceScale = 1;
+            const isActiveSession = marketSession === 'REG' || marketSession === 'PRE' || marketSession === 'POST';
 
-            // 1. Staleness Protection & Environment Shift
-            // If data is > 24 hours stale, we DO NOT bridge it. Bridging 17 days of data erases trend and RSI.
-            const isExtremelyStale = hoursDiff > 24;
-            
-            if (isExtremelyStale) {
-                console.warn(`[Integrity] ${symbol} ${tf} is ${hoursDiff.toFixed(1)}h stale. DISCARDING stale history.`);
-                data = []; // Wipe useless history to prevent indicator distortion
-            } else if (hoursDiff > (timeframeMs / (1000 * 60 * 60)) * 1) {
-                // Shift time if slightly stale (e.g. over weekend) but within reasonable bounds
-                const oneDayMs = 24 * 60 * 60 * 1000;
-                const dayDiffMs = now - lastBar.time;
-                const fullDaysShift = Math.floor(dayDiffMs / oneDayMs) * oneDayMs;
-                const timeShift = fullDaysShift > 0 ? fullDaysShift : (Math.floor(now / oneDayMs) * oneDayMs - Math.floor(lastBar.time / oneDayMs) * oneDayMs);
-
-                data = data.map(b => ({
-                    ...b,
-                    time: b.time + timeShift
-                }));
-            }
-
-            // 2. Intraday Gap Filling (Bridge history to now)
-            // Safety: ONLY bridge if staleness is reasonable (e.g. < 24h).
-            if (livePrice > 0 && hoursDiff > 0.9 && hoursDiff < 24) {
-                let bridgeTime = lastBar.time + timeframeMs;
-                const limit = 24; 
-                let count = 0;
-                const startPrice = lastBar.close;
-                const endPrice = livePrice;
-                const steps = Math.min(limit, Math.floor(hoursDiff));
-                
-                while (bridgeTime < now - timeframeMs/2 && count < limit) {
-                    // Linear interpolation for price so RSI/EMA "catch up" smoothly
-                    const t = (count + 1) / (steps + 1);
-                    const bridgePrice = startPrice + (endPrice - startPrice) * t;
-                    
-                    data.push({
-                        time: bridgeTime,
-                        open: bridgePrice,
-                        high: bridgePrice,
-                        low: bridgePrice,
-                        close: bridgePrice,
-                        volume: 100
-                    });
-                    bridgeTime += timeframeMs;
-                    count++;
-                }
-            }
-
-            // 2b. Emergency Stale Synthesis (Day-Session Warmup)
-            // If data is > 24h stale, we have a Gap that Bridge logic (above) ignores.
-            // We fill today's session with a basic Open-to-Now path so RSI/EMA "wake up".
-            if (livePrice > 0 && isExtremelyStale) {
-                const dayStart = new Date();
-                dayStart.setHours(9, 30, 0, 0); // 9:30 AM EST
-                const sessionStart = dayStart.getTime();
-                
-                if (now > sessionStart) {
-                    let synthTime = sessionStart;
-                    // 60 bars for stability (RSI 14 + EMA 21 need warm-up)
-                    const sessionMinutes = (now - sessionStart) / (1000 * 60);
-                    const synthInterval = Math.max(1, Math.floor(sessionMinutes / 60)) * 60000;
-                    const sessionBars = Math.floor(sessionMinutes / (synthInterval / 60000));
-                    
-                    const openPrice = livePrice - (livePrice * (liveChange / 100)); // Approx Open from Price/Change
-                    
-                    let count = 0;
-                    // Limit to 60 synth bars to avoid flooding
-                    while (synthTime < now - (synthInterval / 2) && count < 60) {
-                        const t = (count + 1) / (sessionBars + 1);
-                        const linearPrice = openPrice + (livePrice - openPrice) * t;
-                        
-                        // ADD STOCHASTIC NOISE (Stochastic Walk)
-                        // This prevents RSI 100/0 by creating wiggles/volatility
-                        const noiseFactor = openPrice * 0.0005; // 0.05% volatility
-                        const noise = (Math.random() - 0.5) * noiseFactor;
-                        const synthPrice = linearPrice + noise;
-
-                        data.push({
-                            time: synthTime,
-                            open: synthPrice,
-                            high: Math.max(synthPrice, openPrice, livePrice) + (Math.abs(noise) * 0.5),
-                            low: Math.min(synthPrice, openPrice, livePrice) - (Math.abs(noise) * 0.5),
-                            close: synthPrice,
-                            volume: 1000
-                        });
-                        synthTime += synthInterval;
-                        count++;
-                    }
-                }
-            }
-
-            // 3. Live Price Injection (Append or Overwrite)
             if (livePrice > 0) {
-                if (data.length === 0) {
-                    // Initialize with a single bar if extremely stale pre-market wiped history
-                    data = [{
+                const isWithinTimeframe = (now - lastBar.time) < timeframeMs;
+
+                if (isWithinTimeframe) {
+                    // Update current active bar cleanly
+                    data = [...data];
+                    data[data.length - 1] = {
+                        ...lastBar,
+                        close: livePrice,
+                        high: Math.max(lastBar.high, livePrice),
+                        low: Math.min(lastBar.low, livePrice),
+                        volume: Math.max(lastBar.volume, liveVolume || 0)
+                    };
+                } else if (isActiveSession) {
+                    // Only append a new partial bar during an active market session
+                    data = [...data, {
                         time: now,
-                        open: livePrice,
-                        high: livePrice,
-                        low: livePrice,
+                        open: lastBar.close,
+                        high: Math.max(lastBar.close, livePrice),
+                        low: Math.min(lastBar.close, livePrice),
                         close: livePrice,
                         volume: liveVolume || 100
                     }];
-                } else {
-                    const refreshedLastBar = data[data.length - 1];
-                    const isWithinTimeframe = (now - refreshedLastBar.time) < timeframeMs;
-
-                    if (isWithinTimeframe) {
-                        // Update current bar
-                        data = [...data];
-                        data[data.length - 1] = {
-                            ...refreshedLastBar,
-                            close: livePrice,
-                            high: Math.max(refreshedLastBar.high, livePrice),
-                            low: Math.min(refreshedLastBar.low, livePrice),
-                            volume: Math.max(refreshedLastBar.volume, liveVolume || 0)
-                        };
-                    } else {
-                        // Append new partial bar
-                        data = [...data, {
-                            time: now,
-                            open: refreshedLastBar.close,
-                            high: Math.max(refreshedLastBar.close, livePrice),
-                            low: Math.min(refreshedLastBar.close, livePrice),
-                            close: livePrice,
-                            volume: liveVolume || 100
-                        }];
-                    }
                 }
             }
 
@@ -756,7 +646,7 @@ async function _fetchMtaUncached(symbol: string): Promise<MultiTimeframeAnalysis
             atr: dailyAtr,
             avgVolume1y: Math.round(avgVolume),
             volumeDiff: volDiff,
-            volatility: (dailyAtr / currentPrice) * 100,
+            volatility: currentPrice > 0 ? (dailyAtr / currentPrice) * 100 : 0,
             dayHigh: dailyData[dailyData.length - 1].high,
             dayLow: dailyData[dailyData.length - 1].low,
             beta,
@@ -773,25 +663,50 @@ export async function fetchMultiTimeframeAnalysis(
     symbol: string,
     forceRefresh: boolean = false
 ): Promise<MultiTimeframeAnalysis | null> {
+    const key = symbol.toUpperCase();
     const now = Date.now();
     const session = publicClient.getMarketSession();
     const ttl = session === 'OFF' ? MTA_TTL_OFFHRS : MTA_TTL_MARKET;
 
-    const cached = global._mtaCacheV2.get(symbol);
+    const cached = global._mtaCacheV2.get(key);
     if (cached) {
-        const isStale = isCacheStaleBy930AM(cached.timestamp);
-        const hasExpired = (now - cached.timestamp >= ttl);
-        if (!isStale && !hasExpired) {
-            console.log(`⚡ [MTA Cache] Returning cached analysis for ${symbol} (last updated ${new Date(cached.timestamp).toLocaleTimeString()})`);
+        if (forceRefresh && now - cached.timestamp < MTA_REFRESH_COOLDOWN_MS) {
+            console.log(`⚡ [MTA Cache] Cooldown active for ${key}; serving cached analysis`);
             return cached.data;
+        }
+        if (!forceRefresh) {
+            const isFresh =
+                session === 'OFF'
+                    ? !isCacheStaleOffHours(cached.timestamp)
+                    : !isCacheStaleBy930AM(cached.timestamp) && (now - cached.timestamp < ttl);
+            if (isFresh) {
+                console.log(`⚡ [MTA Cache] Returning cached analysis for ${key} (last updated ${new Date(cached.timestamp).toLocaleTimeString()})`);
+                return cached.data;
+            }
         }
     }
 
-    const result = await _fetchMtaUncached(symbol);
-    if (result) {
-        global._mtaCacheV2.set(symbol, { data: result, timestamp: now });
+    const existing = inFlightMta.get(key);
+    if (existing) {
+        return existing;
     }
-    return result;
+
+    const promise = (async () => {
+        const result = await _fetchMtaUncached(key);
+        if (result) {
+            if (global._mtaCacheV2.size >= 250 && !global._mtaCacheV2.has(key)) {
+                const oldestKey = global._mtaCacheV2.keys().next().value;
+                if (oldestKey) global._mtaCacheV2.delete(oldestKey);
+            }
+            global._mtaCacheV2.set(key, { data: result, timestamp: Date.now() });
+        }
+        return result;
+    })().finally(() => {
+        inFlightMta.delete(key);
+    });
+
+    inFlightMta.set(key, promise);
+    return promise;
 }
 
 // Deprecated but kept for internal compatibility

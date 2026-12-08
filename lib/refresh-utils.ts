@@ -19,7 +19,7 @@ export const isMarketHoliday = (date: Date): boolean => {
     // Helper: get Nth weekday of a month (e.g., 3rd Monday)
     const nthWeekday = (y: number, m: number, weekday: number, n: number): number => {
         const first = new Date(y, m, 1).getDay();
-        let d = 1 + ((weekday - first + 7) % 7) + (n - 1) * 7;
+        const d = 1 + ((weekday - first + 7) % 7) + (n - 1) * 7;
         return d;
     };
 
@@ -51,6 +51,7 @@ export const isMarketHoliday = (date: Date): boolean => {
     // Observed holidays (if falls on Sat → Fri, if Sun → Mon)
     const weekDay = date.getDay();
     if (month === 0 && day === 2 && weekDay === 1) return true; // New Year's observed (Sun→Mon)
+    if (month === 11 && day === 31 && weekDay === 5) return true; // New Year's observed (Sat→Fri)
     if (month === 6 && day === 3 && weekDay === 5) return true; // July 4th observed (Sat→Fri)
     if (month === 6 && day === 5 && weekDay === 1) return true; // July 4th observed (Sun→Mon)
     if (month === 5 && day === 18 && weekDay === 5) return true; // Juneteenth observed
@@ -61,7 +62,6 @@ export const isMarketHoliday = (date: Date): boolean => {
     // Dynamic holidays (Nth weekday of month)
     if (month === 0 && day === nthWeekday(year, 0, 1, 3)) return true; // MLK Day: 3rd Monday of Jan
     if (month === 1 && day === nthWeekday(year, 1, 1, 3)) return true; // Presidents' Day: 3rd Monday of Feb
-    if (month === 4 && day === nthWeekday(year, 4, 1, 4)) return true; // Memorial Day: last Monday of May (approx via 4th, adjust below)
     if (month === 8 && day === nthWeekday(year, 8, 1, 1)) return true; // Labor Day: 1st Monday of Sep
     if (month === 10 && day === nthWeekday(year, 10, 4, 4)) return true; // Thanksgiving: 4th Thursday of Nov
 
@@ -140,4 +140,76 @@ export const isCacheStaleBy930AM = (cacheTimestamp: number): boolean => {
     }
     return false;
 };
+
+function getNyParts(date: Date): {
+    year: number;
+    month: number;
+    day: number;
+    hour: number;
+    minute: number;
+    second: number;
+    weekday: number;
+} {
+    const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/New_York',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+        weekday: 'short',
+    }).formatToParts(date);
+    const getNum = (type: string) => Number(parts.find(p => p.type === type)?.value ?? 0);
+    const wdMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const rawHour = getNum('hour');
+    return {
+        year: getNum('year'),
+        month: getNum('month') - 1,
+        day: getNum('day'),
+        hour: rawHour === 24 ? 0 : rawHour,
+        minute: getNum('minute'),
+        second: getNum('second'),
+        weekday: wdMap[parts.find(p => p.type === 'weekday')?.value ?? 'Sun'] ?? 0,
+    };
+}
+
+function nyLocalToUtcMs(year: number, month: number, day: number, hour: number, minute: number): number {
+    const guessUtc = Date.UTC(year, month, day, hour, minute, 0, 0);
+    const p = getNyParts(new Date(guessUtc));
+    const nyAsUtc = Date.UTC(p.year, p.month, p.day, p.hour, p.minute, p.second, 0);
+    const offsetMs = nyAsUtc - guessUtc;
+    return guessUtc - offsetMs;
+}
+
+/**
+ * Returns the epoch ms of the most recent regular NYSE market close (4:00 PM America/New_York).
+ */
+export function getLastMarketCloseTimestamp(now: Date = new Date()): number {
+    const ny = getNyParts(now);
+    const cursor = new Date(ny.year, ny.month, ny.day);
+    const isTodayTradingDay = ny.weekday !== 0 && ny.weekday !== 6 && !isMarketHoliday(cursor);
+    const isAfterCloseToday = ny.hour > 16 || (ny.hour === 16 && ny.minute >= 0);
+
+    if (!isTodayTradingDay || !isAfterCloseToday) {
+        for (let i = 0; i < 10; i++) {
+            cursor.setDate(cursor.getDate() - 1);
+            const wd = cursor.getDay();
+            if (wd !== 0 && wd !== 6 && !isMarketHoliday(cursor)) {
+                break;
+            }
+        }
+    }
+
+    return nyLocalToUtcMs(cursor.getFullYear(), cursor.getMonth(), cursor.getDate(), 16, 0);
+}
+
+/**
+ * Returns true if a cached timestamp predates the most recent NYSE market close.
+ */
+export function isCacheStaleOffHours(cacheTimestamp: number, now: Date = new Date()): boolean {
+    if (!Number.isFinite(cacheTimestamp) || cacheTimestamp <= 0) return true;
+    return cacheTimestamp < getLastMarketCloseTimestamp(now);
+}
 

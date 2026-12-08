@@ -6,6 +6,33 @@
 
 PORT=3000
 BASE="http://localhost:$PORT/api/forward-test"
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+load_auth_key() {
+  local env_file="$PROJECT_DIR/.env.local"
+  [ -f "$env_file" ] || return 0
+  local line
+  for key in CRON_SECRET TRADER_ACCESS_KEY ADMIN_API_KEY; do
+    line=$(grep -E "^${key}=" "$env_file" | tail -n 1)
+    if [ -n "$line" ]; then
+      local val="${line#*=}"
+      val="${val%\"}"
+      val="${val#\"}"
+      val="${val%\'}"
+      val="${val#\'}"
+      if [ -n "$val" ]; then
+        printf '%s' "$val"
+        return 0
+      fi
+    fi
+  done
+}
+
+AUTH_KEY="$(load_auth_key)"
+AUTH_HEADER=()
+if [ -n "$AUTH_KEY" ]; then
+  AUTH_HEADER=(-H "Authorization: Bearer $AUTH_KEY")
+fi
 
 ACTION=${1:-run}
 
@@ -13,6 +40,7 @@ case $ACTION in
   run)
     echo "Running forward test..."
     RESULT=$(curl -s --max-time 180 -X POST "$BASE" \
+      "${AUTH_HEADER[@]}" \
       -H 'Content-Type: application/json' -d '{}')
 
     if echo "$RESULT" | python3 -c "import json,sys;d=json.load(sys.stdin);print(d.get('summary','No summary'))" 2>/dev/null; then
@@ -58,6 +86,7 @@ for s in d['signals']:
   reset)
     echo "Resetting forward test..."
     curl -s --max-time 10 -X POST "$BASE" \
+      "${AUTH_HEADER[@]}" \
       -H 'Content-Type: application/json' -d '{"action":"reset"}' | python3 -c "
 import json,sys
 d=json.load(sys.stdin)

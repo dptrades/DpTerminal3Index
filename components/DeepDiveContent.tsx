@@ -1,3 +1,5 @@
+"use client";
+
 import { useEffect, useState } from "react";
 import { Loader2, TrendingUp, TrendingDown, Activity, BarChart2, AlertCircle, Info, RefreshCw, Database, X } from "lucide-react";
 import { MultiTimeframeAnalysis } from "@/lib/market-data";
@@ -30,85 +32,6 @@ export default function DeepDiveContent({ symbol, showOptionsFlow = true, onRefr
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [showFvgInfo, setShowFvgInfo] = useState(false);
-
-    // Simulated paper trading state variables
-    const [tradeQty, setTradeQty] = useState<number>(10);
-    const [stopLossInput, setStopLossInput] = useState<string>("");
-    const [targetProfitInput, setTargetProfitInput] = useState<string>("");
-    const [cash, setCash] = useState<number | null>(null);
-    const [tradeSuccess, setTradeSuccess] = useState<string | null>(null);
-    const [tradeError, setTradeError] = useState<string | null>(null);
-    const [buying, setBuying] = useState<boolean>(false);
-
-    const isVercel = typeof window !== 'undefined' && (window.location.hostname.includes('vercel') || window.location.hostname.includes('dptrade'));
-
-    // Auto-calculate stops based on ATR when data is loaded/updated
-    useEffect(() => {
-        if (data) {
-            const price = data.displayPrice || data.headerPrice || 0;
-            const atr = data.analysis.metrics.atr || (price * 0.02);
-            const ema50 = data.analysis.timeframes.find(t => t.timeframe === '1d')?.ema50;
-            const ema50Floor = (ema50 && ema50 < price && ema50 > price * 0.90) ? ema50 * 0.99 : price - atr;
-            const sl = Math.max(ema50Floor, price - atr * 1.5);
-            const tp = price + atr * 2.0;
-
-            setStopLossInput(sl.toFixed(2));
-            setTargetProfitInput(tp.toFixed(2));
-            setTradeSuccess(null);
-            setTradeError(null);
-        }
-    }, [data]);
-
-    const fetchCash = async () => {
-        try {
-            const res = await fetch('/api/auto-trade');
-            if (res.ok) {
-                const portfolio = await res.json();
-                setCash(portfolio.account.cash);
-            }
-        } catch (e) {}
-    };
-
-    useEffect(() => {
-        if (symbol) {
-            fetchCash();
-        }
-    }, [symbol, tradeSuccess]);
-
-    const handleSimulatedBuy = async () => {
-        if (!symbol || !data) return;
-        setBuying(true);
-        setTradeSuccess(null);
-        setTradeError(null);
-
-        try {
-            const res = await fetch('/api/auto-trade', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    action: 'manual',
-                    symbol,
-                    qty: tradeQty,
-                    stopLoss: parseFloat(stopLossInput),
-                    targetProfit: parseFloat(targetProfitInput)
-                })
-            });
-
-            const resData = await res.json();
-            if (!res.ok) {
-                throw new Error(resData.error || 'Failed to place manual simulated trade');
-            }
-
-            setTradeSuccess(`Simulated Order Filled: Bought ${tradeQty} shares of ${symbol} @ $${data.displayPrice.toFixed(2)}`);
-            fetchCash();
-        } catch (e: any) {
-            setTradeError(e.message || 'Manual execution failed');
-        } finally {
-            setBuying(false);
-        }
-    };
 
     useEffect(() => {
         if (symbol) {

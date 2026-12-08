@@ -1,4 +1,6 @@
 import { env } from './env';
+import { encodeSymbol, validateTicker } from './validation';
+import { fetchWithTimeout } from './http';
 
 const BASE_URL = 'https://paper-api.alpaca.markets/v2';
 const DATA_URL = 'https://data.alpaca.markets/v2';
@@ -50,29 +52,23 @@ export async function fetchAlpacaBars(symbol: string, timeframe: '1Day' | '1Week
         startDate.setDate(startDate.getDate() - daysBack);
         const startIso = startDate.toISOString();
 
-        // 2. Request limit * 2 (buffer) to ensure we cover the period.
-        // Feed: 'sip' is for Pro users, 'iex' is for Free users.
-        const useSip = apiKey.includes('PRO') || apiKey.length > 20; // Heuristic
-        const feed = useSip ? 'sip' : 'iex';
+        // Feed: 'sip' requires paid subscription, 'iex' is free tier.
+        const feed = process.env.ALPACA_DATA_FEED === 'sip' ? 'sip' : 'iex';
         const apiLimit = Math.min(10000, limit * 3);
 
-        let url = `${DATA_URL}/stocks/${symbol}/bars?timeframe=${timeframe}&limit=${apiLimit}&start=${startIso}&adjustment=raw&feed=${feed}`;
-
-        // extended_hours is only valid for intraday timeframes
-        // if (timeframe !== '1Day') {
-        //    url += '&extended_hours=true';
-        // }
+        const encodedSymbol = encodeSymbol(symbol);
+        const url = `${DATA_URL}/stocks/${encodedSymbol}/bars?timeframe=${timeframe}&limit=${apiLimit}&start=${startIso}&adjustment=split&feed=${feed}`;
 
         console.log(`[Alpaca] Fetching ${url}`);
 
-        const response = await fetch(url, {
+        const response = await fetchWithTimeout(url, {
             headers: {
                 'APCA-API-KEY-ID': apiKey,
                 'APCA-API-SECRET-KEY': apiSecret,
                 'Content-Type': 'application/json'
             },
             cache: 'no-store'
-        });
+        }, { timeoutMs: 10000, retries: 1 });
 
         if (!response.ok) {
             const errorText = await response.text();
@@ -106,15 +102,16 @@ export async function fetchAlpacaPrice(symbol: string): Promise<number | null> {
     if (!apiKey || !apiSecret) return null;
 
     try {
-        const url = `${DATA_URL}/stocks/${symbol}/snapshot?feed=iex`;
+        const encodedSymbol = encodeSymbol(symbol);
+        const url = `${DATA_URL}/stocks/${encodedSymbol}/snapshot?feed=iex`;
 
-        const response = await fetch(url, {
+        const response = await fetchWithTimeout(url, {
             headers: {
                 'APCA-API-KEY-ID': apiKey,
                 'APCA-API-SECRET-KEY': apiSecret
             },
             cache: 'no-store'
-        });
+        }, { timeoutMs: 10000, retries: 1 });
 
         if (!response.ok) {
             if (response.status === 429) {
@@ -170,40 +167,60 @@ export async function fetchMultiAlpacaBars(
         startDate.setDate(startDate.getDate() - daysBack);
         const startIso = startDate.toISOString();
 
-        const useSip = apiKey.includes('PRO') || apiKey.length > 20;
-        const feed = useSip ? 'sip' : 'iex';
+        const feed = process.env.ALPACA_DATA_FEED === 'sip' ? 'sip' : 'iex';
         const apiLimit = Math.min(10000, limit * 3);
 
-        const symbolsStr = symbols.join(',');
-        const url = `${DATA_URL}/stocks/bars?symbols=${symbolsStr}&timeframe=${timeframe}&limit=${apiLimit}&start=${startIso}&adjustment=raw&feed=${feed}`;
+        const validSymbols = symbols
+            .map(s => validateTicker(s))
+            .filter((s): s is string => Boolean(s));
+        if (validSymbols.length === 0) return {};
 
-        console.log(`[Alpaca] Fetching multi-bars for ${symbols.length} symbols: ${url}`);
+        const symbolsStr = validSymbols.map(s => encodeURIComponent(s)).join(',');
+        const baseUrl = `${DATA_URL}/stocks/bars?symbols=${symbolsStr}&timeframe=${timeframe}&limit=${apiLimit}&start=${startIso}&adjustment=split&feed=${feed}`;
 
-        const response = await fetch(url, {
-            headers: {
-                'APCA-API-KEY-ID': apiKey,
-                'APCA-API-SECRET-KEY': apiSecret,
-                'Content-Type': 'application/json'
-            },
-            cache: 'no-store'
-        });
+        console.log(`[Alpaca] Fetching multi-bars for ${validSymbols.length} symbols: ${baseUrl}`);
 
-        if (!response.ok) {
-            const errorText = await response.text();
-            console.error(`[Alpaca] Multi-bars Error ${response.status}: ${errorText}`);
-            if (response.status === 429) {
-                alpacaThrottledUntil = Date.now() + (30 * 1000);
-                console.error('[Alpaca] 🛑 Rate limit hit (429). Cooldown 30s.');
-            }
-            return {};
-        }
-
-        const data = await response.json();
         const barsMap: Record<string, AlpacaBar[]> = {};
-        if (data.bars) {
-            for (const sym of Object.keys(data.bars)) {
-                barsMap[sym] = data.bars[sym].slice(-limit);
+        let pageToken: string | null = null;
+        let pages = 0;
+
+        do {
+            const pagedUrl = pageToken
+                ? `${baseUrl}&page_token=${encodeURIComponent(pageToken)}`
+                : baseUrl;
+
+            const response = await fetchWithTimeout(pagedUrl, {
+                headers: {
+                    'APCA-API-KEY-ID': apiKey,
+                    'APCA-API-SECRET-KEY': apiSecret,
+                    'Content-Type': 'application/json'
+                },
+                cache: 'no-store'
+            }, { timeoutMs: 10000, retries: 1 });
+
+            if (!response.ok) {
+                const errorText = await response.text();
+                console.error(`[Alpaca] Multi-bars Error ${response.status}: ${errorText}`);
+                if (response.status === 429) {
+                    alpacaThrottledUntil = Date.now() + (30 * 1000);
+                    console.error('[Alpaca] 🛑 Rate limit hit (429). Cooldown 30s.');
+                }
+                break;
             }
+
+            const data = await response.json();
+            if (data.bars) {
+                for (const sym of Object.keys(data.bars)) {
+                    if (!barsMap[sym]) barsMap[sym] = [];
+                    barsMap[sym].push(...data.bars[sym]);
+                }
+            }
+            pageToken = data.next_page_token || null;
+            pages++;
+        } while (pageToken && pages < 5);
+
+        for (const sym of Object.keys(barsMap)) {
+            barsMap[sym] = barsMap[sym].slice(-limit);
         }
         return barsMap;
     } catch (e) {

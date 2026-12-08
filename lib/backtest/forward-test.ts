@@ -1,10 +1,11 @@
 import { fetchAlpacaBars } from '../alpaca';
 import { fetchLivePrice } from '../market-data';
 import { scanConviction, scanAlphaHunter } from '../conviction';
-import { calculateIndicators, calculateConfluenceScore } from '../indicators';
+import { scoreTechnical as scoreTechnicalBars } from './scorer';
+import type { BacktestBar } from './types';
 import { saveToBlob, getFromBlob } from '../blob-storage';
 import { getMarketSession } from '../refresh-utils';
-import type { OHLCVData } from '../../types/financial';
+import { localDateString } from '../localdate';
 import type { ConvictionStock } from '../../types/stock';
 import { SECTOR_MAP } from '../constants';
 
@@ -118,7 +119,7 @@ export interface ForwardTestState {
 function createInitialState(): ForwardTestState {
     return {
         config: CONFIG,
-        startDate: new Date().toISOString().slice(0, 10),
+        startDate: localDateString(),
         account: {
             cash: CONFIG.initialBalance,
             equity: CONFIG.initialBalance,
@@ -263,36 +264,26 @@ async function discoverCandidates(): Promise<{ candidates: CandidateStock[]; top
         try {
             const bars = await fetchAlpacaBars(symbol, '1Day', 260);
             if (bars && bars.length >= 60) {
-                const ohlcv: OHLCVData[] = bars.map(b => ({
-                    time: new Date(b.t).getTime(), open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v,
-                }));
-                const indicators = calculateIndicators(ohlcv);
-                const latest = indicators[indicators.length - 1];
-                if (latest && latest.rsi14 !== undefined) {
-                    const confluence = calculateConfluenceScore(latest);
-                    techScore = confluence.strength;
-                    trend = confluence.trend;
-
-                    const rsi = latest.rsi14 || 50;
-                    if (rsi > 80) techScore = Math.max(0, techScore - 10);
-
-                    if (bars.length >= 252) {
-                        const high52w = Math.max(...bars.slice(-252).map(b => b.h));
-                        if (high52w > 0 && latest.close >= high52w * 0.95) techScore = Math.min(100, techScore + 10);
-                    }
-
-                    if (bars.length >= 21 && spy20dReturn !== 0) {
-                        const rel = (bars[bars.length - 1].c / bars[bars.length - 21].c) - 1 - spy20dReturn;
-                        if (rel > 0.05) techScore = Math.min(100, techScore + 10);
-                        else if (rel < -0.05) techScore = Math.max(0, techScore - 5);
-                    }
-
-                    reasons = confluence.trend === 'BULLISH'
-                        ? confluence.bullSignals.slice(0, 4)
-                        : confluence.bearSignals.slice(0, 4);
+                const backtestBars: BacktestBar[] = bars.map(b => {
+                    const d = new Date(b.t);
+                    return {
+                        time: d.getTime(),
+                        date: d.toISOString().slice(0, 10),
+                        open: b.o,
+                        high: b.h,
+                        low: b.l,
+                        close: b.c,
+                        volume: b.v,
+                    };
+                });
+                const scored = scoreTechnicalBars(backtestBars, spy20dReturn);
+                if (scored) {
+                    techScore = scored.score;
+                    trend = scored.trend;
+                    reasons = scored.reasons;
                 }
             }
-        } catch (e) {
+        } catch {
             techScore = stock.technicalScore || 0;
         }
 
@@ -321,7 +312,7 @@ async function discoverCandidates(): Promise<{ candidates: CandidateStock[]; top
 
 export async function runForwardTest(): Promise<{ state: ForwardTestState; summary: string }> {
     const state = await loadState();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localDateString();
 
     if (state.lastRunDate === today) {
         return { state, summary: `Already ran today (${today}). No action taken.` };
@@ -404,7 +395,7 @@ export async function runForwardTest(): Promise<{ state: ForwardTestState; summa
     // Process partial closes (scale-outs)
     for (const { pos, price, sellQty, reason, newStop } of toPartialClose) {
         const pnl = (price - pos.entryPrice) * sellQty;
-        const pnlPct = ((price - pos.entryPrice) / pos.entryPrice) * 100;
+        const pnlPct = pos.entryPrice > 0 ? ((price - pos.entryPrice) / pos.entryPrice) * 100 : 0;
         const holdDays = Math.round((new Date(today).getTime() - new Date(pos.entryDate).getTime()) / (1000 * 3600 * 24));
 
         state.trades.push({
@@ -425,7 +416,7 @@ export async function runForwardTest(): Promise<{ state: ForwardTestState; summa
     // Process full closes
     for (const { pos, price, reason } of toFullClose) {
         const pnl = (price - pos.entryPrice) * pos.qty;
-        const pnlPct = ((price - pos.entryPrice) / pos.entryPrice) * 100;
+        const pnlPct = pos.entryPrice > 0 ? ((price - pos.entryPrice) / pos.entryPrice) * 100 : 0;
         const holdDays = Math.round((new Date(today).getTime() - new Date(pos.entryDate).getTime()) / (1000 * 3600 * 24));
 
         state.trades.push({
@@ -444,6 +435,19 @@ export async function runForwardTest(): Promise<{ state: ForwardTestState; summa
 
     // Remove positions with 0 qty
     state.positions = state.positions.filter(p => p.qty > 0);
+
+    // Recompute equity post-exits so Step 3 position sizing uses current capital
+    let preEntryPositionsValue = 0;
+    for (const pos of state.positions) {
+        try {
+            const liveData = await fetchLivePrice(pos.symbol);
+            const price = (liveData as any)?.price || pos.entryPrice;
+            preEntryPositionsValue += pos.qty * price;
+        } catch {
+            preEntryPositionsValue += pos.qty * pos.entryPrice;
+        }
+    }
+    state.account.equity = state.account.cash + preEntryPositionsValue;
 
     // ── Step 3: Discover candidates from live scanners and enter ──
 

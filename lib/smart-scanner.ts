@@ -3,28 +3,56 @@
  * Dynamically discovers high-potential stocks using multiple signals
  */
 
-// Import and re-export types for backwards compatibility
+import { fetchWithTimeout } from './http';
 import type { DiscoveredStock } from '../types/stock';
 export type { DiscoveredStock } from '../types/stock';
 
-// Top gainers/volume from Yahoo Finance screener
+// Yahoo Finance predefined screener endpoint
 const YAHOO_SCREENER_URL = 'https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved';
 
+export interface ScreenerQuoteCandidate {
+    symbol?: string;
+    shortName?: string;
+    longName?: string;
+    regularMarketPrice?: number;
+    preMarketPrice?: number;
+    regularMarketVolume?: number;
+    preMarketVolume?: number;
+    averageDailyVolume10Day?: number;
+    regularMarketChangePercent?: number;
+    preMarketChangePercent?: number;
+}
+
 /**
- * Scan for unusual volume stocks (2x+ average)
- * Uses Yahoo Finance's built-in screeners
+ * Liquidity & quality filter for Smart Discovery candidates.
+ * Excludes non-equity symbols, sub-$5 penny stocks, and illiquid micro-caps.
+ */
+export function isLiquidDiscoveryCandidate(quote: ScreenerQuoteCandidate): boolean {
+    const sym = quote.symbol?.trim() || '';
+    if (!sym || sym.includes('.') || sym.includes('-') || sym.includes('^') || sym.includes('=')) {
+        return false;
+    }
+    const price = quote.preMarketPrice || quote.regularMarketPrice || 0;
+    if (price < 5) return false;
+
+    const avgVol = quote.averageDailyVolume10Day || quote.regularMarketVolume || 0;
+    return avgVol >= 500_000;
+}
+
+/**
+ * Scan for unusual volume stocks (1.5x+ average)
  */
 export async function scanUnusualVolume(): Promise<DiscoveredStock[]> {
     const results: DiscoveredStock[] = [];
 
     try {
-        // Fetch most active stocks
-        const response = await fetch(
-            'https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds=most_actives&count=25',
+        const response = await fetchWithTimeout(
+            `${YAHOO_SCREENER_URL}?scrIds=most_actives&count=25`,
             {
                 headers: { 'User-Agent': 'Mozilla/5.0' },
                 cache: 'no-store'
-            }
+            },
+            { timeoutMs: 8000, retries: 1 }
         );
 
         if (!response.ok) {
@@ -33,18 +61,17 @@ export async function scanUnusualVolume(): Promise<DiscoveredStock[]> {
         }
 
         const data = await response.json();
-        const quotes = data?.finance?.result?.[0]?.quotes || [];
+        const quotes: ScreenerQuoteCandidate[] = data?.finance?.result?.[0]?.quotes || [];
 
         for (const quote of quotes) {
-            // Filter: Only US stocks with significant volume
-            if (!quote.symbol || quote.symbol.includes('.') || quote.symbol.includes('-')) continue;
+            if (!isLiquidDiscoveryCandidate(quote)) continue;
 
-            const currentVolume = quote.preMarketVolume || quote.regularMarketVolume;
-            if (quote.averageDailyVolume10Day && currentVolume) {
+            const currentVolume = quote.preMarketVolume || quote.regularMarketVolume || 0;
+            if (quote.averageDailyVolume10Day && currentVolume > 0) {
                 const volumeRatio = currentVolume / quote.averageDailyVolume10Day;
                 if (volumeRatio >= 1.5) {
                     results.push({
-                        symbol: quote.symbol,
+                        symbol: quote.symbol!,
                         name: quote.shortName || quote.longName,
                         source: 'volume',
                         signal: `${volumeRatio.toFixed(1)}x avg volume`,
@@ -64,34 +91,35 @@ export async function scanUnusualVolume(): Promise<DiscoveredStock[]> {
 }
 
 /**
- * Scan for top gainers (momentum)
+ * Scan for top gainers (+5%+ momentum)
  */
 export async function scanTopGainers(): Promise<DiscoveredStock[]> {
     const results: DiscoveredStock[] = [];
 
     try {
-        const response = await fetch(
-            'https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds=day_gainers&count=25',
+        const response = await fetchWithTimeout(
+            `${YAHOO_SCREENER_URL}?scrIds=day_gainers&count=25`,
             {
                 headers: { 'User-Agent': 'Mozilla/5.0' },
                 cache: 'no-store'
-            }
+            },
+            { timeoutMs: 8000, retries: 1 }
         );
 
         if (!response.ok) return results;
 
         const data = await response.json();
-        const quotes = data?.finance?.result?.[0]?.quotes || [];
+        const quotes: ScreenerQuoteCandidate[] = data?.finance?.result?.[0]?.quotes || [];
 
         for (const quote of quotes) {
-            if (!quote.symbol || quote.symbol.includes('.') || quote.symbol.includes('-')) continue;
+            if (!isLiquidDiscoveryCandidate(quote)) continue;
             const changePercent = quote.preMarketChangePercent || quote.regularMarketChangePercent || 0;
             if (changePercent >= 5) {
                 results.push({
-                    symbol: quote.symbol,
+                    symbol: quote.symbol!,
                     name: quote.shortName || quote.longName,
                     source: 'technical',
-                    signal: `+${changePercent.toFixed(1)}% pre-mkt/today`,
+                    signal: `+${changePercent.toFixed(1)}% surge`,
                     strength: Math.min(100, Math.round(changePercent * 5)),
                     timestamp: new Date()
                 });
@@ -106,7 +134,49 @@ export async function scanTopGainers(): Promise<DiscoveredStock[]> {
     return results;
 }
 
+/**
+ * Scan for top losers (-5%+ breakdowns for PUT setups)
+ */
+export async function scanTopLosers(): Promise<DiscoveredStock[]> {
+    const results: DiscoveredStock[] = [];
 
+    try {
+        const response = await fetchWithTimeout(
+            `${YAHOO_SCREENER_URL}?scrIds=day_losers&count=25`,
+            {
+                headers: { 'User-Agent': 'Mozilla/5.0' },
+                cache: 'no-store'
+            },
+            { timeoutMs: 8000, retries: 1 }
+        );
+
+        if (!response.ok) return results;
+
+        const data = await response.json();
+        const quotes: ScreenerQuoteCandidate[] = data?.finance?.result?.[0]?.quotes || [];
+
+        for (const quote of quotes) {
+            if (!isLiquidDiscoveryCandidate(quote)) continue;
+            const changePercent = quote.preMarketChangePercent || quote.regularMarketChangePercent || 0;
+            if (changePercent <= -5) {
+                results.push({
+                    symbol: quote.symbol!,
+                    name: quote.shortName || quote.longName,
+                    source: 'technical',
+                    signal: `${changePercent.toFixed(1)}% breakdown`,
+                    strength: Math.min(100, Math.round(Math.abs(changePercent) * 5)),
+                    timestamp: new Date()
+                });
+            }
+        }
+
+        console.log(`[SmartScanner] Losers scan found ${results.length} stocks`);
+    } catch (e) {
+        console.error('[SmartScanner] Losers scan error:', e);
+    }
+
+    return results;
+}
 
 /**
  * Consolidate and deduplicate discovered stocks
@@ -132,25 +202,24 @@ export function consolidateDiscoveries(discoveries: DiscoveredStock[]): Discover
 }
 
 /**
- * Run full smart scan - combines all discovery methods
+ * Run full smart scan - combines volume, gainers, and losers discovery
  */
 export async function runSmartScan(): Promise<DiscoveredStock[]> {
     console.log('[SmartScanner] Starting full market scan...');
     const startTime = Date.now();
 
-    // Run remaining scans in parallel
-    const [volumeStocks, gainerStocks] = await Promise.all([
+    const [volumeStocks, gainerStocks, loserStocks] = await Promise.all([
         scanUnusualVolume(),
-        scanTopGainers()
+        scanTopGainers(),
+        scanTopLosers()
     ]);
 
-    // Combine all discoveries
     const allDiscoveries = [
         ...volumeStocks,
-        ...gainerStocks
+        ...gainerStocks,
+        ...loserStocks
     ];
 
-    // Consolidate and deduplicate
     const consolidated = consolidateDiscoveries(allDiscoveries);
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);

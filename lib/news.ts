@@ -11,25 +11,21 @@ interface NewsCacheEntry {
     expiry: number;
 }
 const newsCache = new Map<string, NewsCacheEntry>();
+const MAX_NEWS_CACHE = 300;
 const NEWS_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
 
-export async function getNewsData(symbol: string, type: 'news' | 'social' | 'analyst' = 'news'): Promise<NewsItem[]> {
-    // Check Cache
-    const cacheKey = `${symbol}-${type}`;
+export async function getNewsData(symbol: string, _type: 'news' | 'social' | 'analyst' = 'news'): Promise<NewsItem[]> {
+    // Check Cache (normalize by symbol since Yahoo search is identical regardless of type)
+    const cacheKey = symbol.trim().toUpperCase();
     const cached = newsCache.get(cacheKey);
     if (cached && Date.now() < cached.expiry) {
         return cached.data;
     }
 
     try {
-        // Fetch articles and Finnhub NLP sentiment in parallel. 
-        // We use a 3-second timeout for sentiment since Finnhub can hang when rate limited.
-        const sentimentPromise = finnhubClient.getNewsSentiment(symbol).catch(() => null);
-        const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000));
-
         const [results, finnhubSentiment] = await Promise.all([
             yahooFinance.search(symbol, { newsCount: 20 }, { validateResult: false }) as Promise<any>,
-            Promise.race([sentimentPromise, timeoutPromise])
+            finnhubClient.getNewsSentiment(symbol).catch(() => null),
         ]);
 
         if (!results.news || results.news.length === 0) {
@@ -130,7 +126,11 @@ export async function getNewsData(symbol: string, type: 'news' | 'social' | 'ana
                 };
             });
 
-        // Save to Cache
+        // Save to Cache (bounded)
+        if (newsCache.size >= MAX_NEWS_CACHE && !newsCache.has(cacheKey)) {
+            const oldestKey = newsCache.keys().next().value;
+            if (oldestKey) newsCache.delete(oldestKey);
+        }
         newsCache.set(cacheKey, { data: items, expiry: Date.now() + NEWS_CACHE_TTL });
 
         return items;

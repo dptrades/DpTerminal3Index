@@ -19,8 +19,8 @@ export async function GET() {
             global._alphaHunterCacheV8 = await getFromBlob(RELATIVE_ALPHA_CACHE_PATH, null);
         }
 
-        let megaCapStocks = global._megaCapCacheV9?.data || [];
-        let alphaStocks = global._alphaHunterCacheV8?.data || [];
+        const megaCapStocks = global._megaCapCacheV9?.data || [];
+        const alphaStocks = global._alphaHunterCacheV8?.data || [];
 
         // If caches are empty (e.g. server restart), trigger scan in background
         if (megaCapStocks.length === 0 && alphaStocks.length === 0) {

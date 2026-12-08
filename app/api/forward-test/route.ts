@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runForwardTest, loadState, resetForwardTest } from '@/lib/backtest/forward-test';
+import { verifyMutationAuth } from '@/lib/api-auth';
 
 export const maxDuration = 300;
 
@@ -7,12 +8,16 @@ export async function GET() {
     try {
         const state = await loadState();
         return NextResponse.json(state);
-    } catch (err: any) {
-        return NextResponse.json({ error: err.message }, { status: 500 });
+    } catch (err) {
+        console.error('[ForwardTest API] GET Error:', err);
+        return NextResponse.json({ error: 'Failed to load forward test state' }, { status: 500 });
     }
 }
 
 export async function POST(req: NextRequest) {
+    const authError = await verifyMutationAuth(req);
+    if (authError) return authError;
+
     try {
         const body = await req.json().catch(() => ({}));
 
@@ -23,8 +28,8 @@ export async function POST(req: NextRequest) {
 
         const { state, summary } = await runForwardTest();
         return NextResponse.json({ status: 'ok', summary, state });
-    } catch (err: any) {
-        console.error('[ForwardTest API] Error:', err);
-        return NextResponse.json({ error: err.message }, { status: 500 });
+    } catch (err) {
+        console.error('[ForwardTest API] POST Error:', err);
+        return NextResponse.json({ error: 'Forward test execution failed' }, { status: 500 });
     }
 }

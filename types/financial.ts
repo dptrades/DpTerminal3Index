@@ -81,7 +81,7 @@ export interface MultiTimeframeConfluenceResult {
     score: number;
     trend: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
     reasons: string[];
-    executionAction: 'BUY' | 'WAIT';
+    executionAction: 'BUY' | 'SELL' | 'WAIT';
     executionReasons: string[];
     timeframeDetails: {
         [key: string]: {

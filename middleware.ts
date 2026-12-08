@@ -1,58 +1,89 @@
-import { NextResponse } from 'next/server'
-import type { NextRequest } from 'next/server'
-import { jwtVerify } from 'jose'
-import { env } from './lib/env'
+import { NextResponse } from 'next/server';
+import type { NextRequest } from 'next/server';
+import { jwtVerify } from 'jose';
 
-const SECRET_KEY = env.JWT_SECRET || "";
-const key = new TextEncoder().encode(SECRET_KEY);
+const STATIC_ASSET_REGEX = /\.(?:ico|png|jpg|jpeg|svg|webp|gif|css|js|map|woff2?|ttf|txt|xml)$/i;
+
+function isProtectedApiRequest(pathname: string, method: string): boolean {
+    if (pathname.startsWith('/api/admin')) return true;
+    if (pathname.startsWith('/api/auto-trade')) return true;
+    if (pathname.startsWith('/api/paper-trade')) return true;
+    if (pathname.startsWith('/api/backtest/run')) return true;
+    if (pathname.startsWith('/api/exit-monitor') && method !== 'GET') return true;
+    if (pathname.startsWith('/api/forward-test') && method !== 'GET') return true;
+    if (pathname.startsWith('/api/scorecard') && method !== 'GET') return true;
+    return false;
+}
 
 export async function middleware(request: NextRequest) {
-    const session = request.cookies.get('session')?.value
+    const { pathname } = request.nextUrl;
+    const method = request.method.toUpperCase();
 
     // Paths that don't require authentication
     if (
-        request.nextUrl.pathname.startsWith('/api/auth') ||
-        request.nextUrl.pathname.startsWith('/api/live-price') ||
-        request.nextUrl.pathname.startsWith('/api/options/track') ||
-        request.nextUrl.pathname.startsWith('/api/cron') ||
-        request.nextUrl.pathname.startsWith('/_next') ||
-        request.nextUrl.pathname.includes('.') // Static files
+        pathname.startsWith('/api/auth') ||
+        pathname.startsWith('/api/live-price') ||
+        pathname.startsWith('/api/cron') ||
+        pathname.startsWith('/_next') ||
+        (!pathname.startsWith('/api') && STATIC_ASSET_REGEX.test(pathname))
     ) {
-        return NextResponse.next()
+        return NextResponse.next();
     }
 
     // Beta features ringfencing
     const enableBetaFeatures = process.env.NEXT_PUBLIC_ENABLE_BETA_FEATURES === 'true';
-    if (!enableBetaFeatures && (request.nextUrl.pathname.startsWith('/performance') || request.nextUrl.pathname.startsWith('/daydream'))) {
+    if (!enableBetaFeatures && (pathname.startsWith('/performance') || pathname.startsWith('/daydream'))) {
         return NextResponse.redirect(new URL('/', request.url));
     }
 
-    if (!session) {
-        // If it's an API route, return 401
-        // Bypassed for now to allow dashboard access without login
-        /*
-        if (request.nextUrl.pathname.startsWith('/api')) {
-            return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    const protectedApi = isProtectedApiRequest(pathname, method);
+    const session = request.cookies.get('session')?.value;
+    const hasKeyHeader = Boolean(
+        request.headers.get('x-admin-key') || request.headers.get('authorization')
+    );
+
+    const secret = process.env.JWT_SECRET;
+    if (!secret) {
+        if (protectedApi) {
+            return NextResponse.json({ error: 'Server authentication not configured' }, { status: 500 });
         }
-        */
-        // If it's a page, we handle it client-side in layout/page for better UX (showing the overlay)
-        // but we still want to ensure cookies are cleared if invalid
-        return NextResponse.next()
+        return NextResponse.next();
     }
 
-    try {
-        await jwtVerify(session, key);
-        return NextResponse.next()
-    } catch (error) {
-        // Invalid session, clear cookie
-        const response = NextResponse.next()
-        response.cookies.delete('session')
-        return response
+    let validSession = false;
+    let invalidSessionCookie = false;
+
+    if (session) {
+        try {
+            const key = new TextEncoder().encode(secret);
+            const { payload } = await jwtVerify(session, key, { algorithms: ['HS256'] });
+            if (payload.typ === 'session' && payload.user) {
+                validSession = true;
+            } else {
+                invalidSessionCookie = true;
+            }
+        } catch {
+            invalidSessionCookie = true;
+        }
     }
+
+    if (protectedApi && !validSession && !hasKeyHeader) {
+        const res = NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        if (invalidSessionCookie) res.cookies.delete('session');
+        return res;
+    }
+
+    if (invalidSessionCookie) {
+        const res = NextResponse.next();
+        res.cookies.delete('session');
+        return res;
+    }
+
+    return NextResponse.next();
 }
 
 export const config = {
     matcher: [
         '/((?!_next/static|_next/image|favicon.ico).*)',
     ],
-}
+};

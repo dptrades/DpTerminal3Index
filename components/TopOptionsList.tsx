@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Target, TrendingUp, TrendingDown, Clock, Shield, Zap, ChevronRight, Pin, Check, RefreshCw } from 'lucide-react';
 import DataSourceIndicator from './ui/DataSourceIndicator';
 import { OptionRecommendation } from '../lib/options';
@@ -16,36 +16,41 @@ interface TopOptionsListProps {
 
 export default function TopOptionsList({ options, symbol, loading, companyName, underlyingPrice, isSideColumn }: TopOptionsListProps) {
     const [priceFlashes, setPriceFlashes] = useState<Record<string, 'up' | 'down' | null>>({});
-    const [prevPrices, setPrevPrices] = useState<Record<string, number>>({});
+    const prevPricesRef = useRef<Record<string, number>>({});
     const [trackedSymbols, setTrackedSymbols] = useState<Record<string, boolean>>({});
     const [trackLoading, setTrackLoading] = useState<Record<string, boolean>>({});
 
     useEffect(() => {
+        if (!symbol) return;
+        const controller = new AbortController();
         const checkTrackedStatus = async () => {
-            if (!symbol) return;
             try {
-                const res = await fetch(`/api/options/track?ticker=${symbol}`);
-                if (res.ok) {
+                const res = await fetch(`/api/options/track?ticker=${encodeURIComponent(symbol)}`, { signal: controller.signal });
+                if (res.ok && !controller.signal.aborted) {
                     const { tracked } = await res.json();
                     const statusMap: Record<string, boolean> = {};
-                    tracked.forEach((o: any) => {
+                    (tracked || []).forEach((o: any) => {
                         const normalizedId = (o.id || '').replace(/\s+/g, '');
                         statusMap[normalizedId] = true;
                     });
                     setTrackedSymbols(statusMap);
                 }
-            } catch (e) {
+            } catch (e: unknown) {
+                if ((e as Error)?.name === 'AbortError') return;
                 console.error('Failed to check tracked status:', e);
             }
         };
 
         checkTrackedStatus();
+        return () => controller.abort();
     }, [symbol, options]);
 
     useEffect(() => {
-        const newFlashes: Record<string, 'up' | 'down' | null> = { ...priceFlashes };
+        const newFlashes: Record<string, 'up' | 'down' | null> = {};
+        const prevPrices = prevPricesRef.current;
         const newPrevPrices: Record<string, number> = { ...prevPrices };
         let hasChanges = false;
+        const timers: Array<ReturnType<typeof setTimeout>> = [];
 
         options.forEach((opt) => {
             const key = opt.symbol || `${opt.strike}-${opt.expiry}-${opt.type}`;
@@ -53,15 +58,15 @@ export default function TopOptionsList({ options, symbol, loading, companyName, 
                 if (opt.contractPrice > prevPrices[key]) {
                     newFlashes[key] = 'up';
                     hasChanges = true;
-                    setTimeout(() => {
+                    timers.push(setTimeout(() => {
                         setPriceFlashes(prev => ({ ...prev, [key]: null }));
-                    }, 1000);
+                    }, 1000));
                 } else if (opt.contractPrice < prevPrices[key]) {
                     newFlashes[key] = 'down';
                     hasChanges = true;
-                    setTimeout(() => {
+                    timers.push(setTimeout(() => {
                         setPriceFlashes(prev => ({ ...prev, [key]: null }));
-                    }, 1000);
+                    }, 1000));
                 }
             }
             if (opt.contractPrice !== undefined) {
@@ -69,10 +74,15 @@ export default function TopOptionsList({ options, symbol, loading, companyName, 
             }
         });
 
+        prevPricesRef.current = newPrevPrices;
         if (hasChanges) {
-            setPriceFlashes(newFlashes);
+            const t = setTimeout(() => setPriceFlashes(prev => ({ ...prev, ...newFlashes })), 0);
+            timers.push(t);
         }
-        setPrevPrices(newPrevPrices);
+
+        return () => {
+            timers.forEach(t => clearTimeout(t));
+        };
     }, [options]);
 
     const handleTrack = async (option: OptionRecommendation) => {
@@ -188,23 +198,30 @@ export default function TopOptionsList({ options, symbol, loading, companyName, 
                                         {opt.rsi > 70 ? 'Overbought' : 'Oversold'}
                                     </span>
                                 )}
-                                <button
-                                    onClick={(e) => { e.stopPropagation(); handleTrack(opt); }}
-                                    disabled={trackedSymbols[(opt.symbol || '').replace(/\s+/g, '')] || trackLoading[opt.symbol || '']}
-                                    className={`mt-1 p-1 rounded-md border transition-all flex items-center gap-1 ${trackedSymbols[(opt.symbol || '').replace(/\s+/g, '')]
-                                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
-                                        : 'bg-gray-800/50 border-gray-700 hover:border-blue-500/50 text-gray-400 hover:text-white'
-                                        }`}
-                                    title={trackedSymbols[opt.symbol || ''] ? "Tracked" : "Track Performance"}
-                                >
-                                    {trackLoading[opt.symbol || ''] ? (
-                                        <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                                    ) : trackedSymbols[opt.symbol || ''] ? (
-                                        <Check className="w-2.5 h-2.5" />
-                                    ) : (
-                                        <Pin className="w-2.5 h-2.5" />
-                                    )}
-                                </button>
+                                {(() => {
+                                    const normalizedSym = (opt.symbol || '').replace(/\s+/g, '');
+                                    const isTracked = Boolean(trackedSymbols[normalizedSym]);
+                                    const isTracking = Boolean(trackLoading[opt.symbol || '']);
+                                    return (
+                                        <button
+                                            onClick={(e) => { e.stopPropagation(); handleTrack(opt); }}
+                                            disabled={isTracked || isTracking}
+                                            className={`mt-1 p-1 rounded-md border transition-all flex items-center gap-1 ${isTracked
+                                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                                                : 'bg-gray-800/50 border-gray-700 hover:border-blue-500/50 text-gray-400 hover:text-white'
+                                                }`}
+                                            title={isTracked ? "Tracked" : "Track Performance"}
+                                        >
+                                            {isTracking ? (
+                                                <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                                            ) : isTracked ? (
+                                                <Check className="w-2.5 h-2.5" />
+                                            ) : (
+                                                <Pin className="w-2.5 h-2.5" />
+                                            )}
+                                        </button>
+                                    );
+                                })()}
                             </div>
                         </div>
 

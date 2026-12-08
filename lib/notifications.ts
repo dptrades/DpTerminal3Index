@@ -5,6 +5,8 @@
 
 import { env } from './env';
 import { localDateString } from './localdate';
+import { escapeHtml } from './validation';
+import { fetchWithTimeout } from './http';
 
 export interface NotificationPayload {
     subject: string;
@@ -40,14 +42,16 @@ export async function sendEmailAlert(payload: NotificationPayload): Promise<bool
                     </tr>
                     ${payload.stocks.map((s, i) => `
                         <tr style="background: ${i % 2 === 0 ? '#f8fafc' : '#e2e8f0'};">
-                            <td style="padding: 10px; font-weight: bold;">${s.symbol}</td>
-                            <td style="padding: 10px;">${s.signal}</td>
-                            <td style="padding: 10px; text-align: right; color: ${s.strength >= 70 ? '#16a34a' : '#f59e0b'};">${s.strength}%</td>
+                            <td style="padding: 10px; font-weight: bold;">${escapeHtml(s.symbol)}</td>
+                            <td style="padding: 10px;">${escapeHtml(s.signal)}</td>
+                            <td style="padding: 10px; text-align: right; color: ${s.strength >= 70 ? '#16a34a' : '#f59e0b'};">${escapeHtml(s.strength)}%</td>
                         </tr>
                     `).join('')}
                 </table>
             `;
         }
+
+        const safeMessage = escapeHtml(payload.message).replace(/\n/g, '<br/>');
 
         const html = `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
@@ -55,7 +59,7 @@ export async function sendEmailAlert(payload: NotificationPayload): Promise<bool
                     <h1 style="color: white; margin: 0;">🎯 DP TradeDesk Alert</h1>
                 </div>
                 <div style="padding: 20px; background: #f8fafc;">
-                    <p style="font-size: 16px; color: #334155;">${payload.message}</p>
+                    <p style="font-size: 16px; color: #334155;">${safeMessage}</p>
                     ${stocksHtml}
                     <div style="margin-top: 20px; padding-top: 20px; border-top: 1px solid #e2e8f0;">
                         <a href="${env.baseUrl}/conviction" 
@@ -70,7 +74,7 @@ export async function sendEmailAlert(payload: NotificationPayload): Promise<bool
             </div>
         `;
 
-        const response = await fetch('https://api.resend.com/emails', {
+        const response = await fetchWithTimeout('https://api.resend.com/emails', {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${env.RESEND_API_KEY}`,
@@ -82,7 +86,7 @@ export async function sendEmailAlert(payload: NotificationPayload): Promise<bool
                 subject: payload.subject,
                 html: html
             })
-        });
+        }, { timeoutMs: 8000, retries: 1 });
 
         if (response.ok) {
             console.log(`[Notify] Email sent to ${recipients.join(', ')}`);
@@ -133,7 +137,7 @@ export async function sendSMSAlert(payload: NotificationPayload): Promise<boolea
         const url = `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`;
         const auth = Buffer.from(`${accountSid}:${authToken}`).toString('base64');
 
-        const response = await fetch(url, {
+        const response = await fetchWithTimeout(url, {
             method: 'POST',
             headers: {
                 'Authorization': `Basic ${auth}`,
@@ -144,7 +148,7 @@ export async function sendSMSAlert(payload: NotificationPayload): Promise<boolea
                 From: fromPhone,
                 Body: smsBody
             })
-        });
+        }, { timeoutMs: 8000, retries: 1 });
 
         if (response.ok) {
             console.log(`[Notify] SMS sent to ${alertPhone}`);
@@ -190,10 +194,10 @@ export async function sendMorningBriefAlert(payload: MorningBriefPayload): Promi
     try {
         const renderRow = (s: any, scoreKey: string, scoreLabel: string) => `
             <tr>
-                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-weight: bold; color: #0f172a;">${s.symbol}</td>
-                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; color: #475569; font-size: 14px;">${s.signal}</td>
-                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; text-align: right; color: ${s[scoreKey] >= 70 ? '#16a34a' : '#f59e0b'}; font-weight: bold;">${s[scoreKey]} ${scoreLabel}</td>
-                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; text-align: right; color: ${s.change >= 0 ? '#16a34a' : '#ef4444'};">${s.change > 0 ? '+' : ''}${s.change.toFixed(2)}%</td>
+                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-weight: bold; color: #0f172a;">${escapeHtml(s.symbol)}</td>
+                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; color: #475569; font-size: 14px;">${escapeHtml(s.signal)}</td>
+                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; text-align: right; color: ${s[scoreKey] >= 70 ? '#16a34a' : '#f59e0b'}; font-weight: bold;">${escapeHtml(s[scoreKey])} ${escapeHtml(scoreLabel)}</td>
+                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; text-align: right; color: ${s.change >= 0 ? '#16a34a' : '#ef4444'};">${s.change > 0 ? '+' : ''}${Number(s.change).toFixed(2)}%</td>
             </tr>
         `;
 
@@ -230,7 +234,7 @@ export async function sendMorningBriefAlert(payload: MorningBriefPayload): Promi
             </div>
         `;
 
-        const response = await fetch('https://api.resend.com/emails', {
+        const response = await fetchWithTimeout('https://api.resend.com/emails', {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${env.RESEND_API_KEY}`,
@@ -242,7 +246,7 @@ export async function sendMorningBriefAlert(payload: MorningBriefPayload): Promi
                 subject: `🌅 Morning Briefing - ${localDateString()}`,
                 html: html
             })
-        });
+        }, { timeoutMs: 8000, retries: 1 });
 
         if (response.ok) {
             console.log(`[Notify] Morning Brief sent to ${recipients.join(', ')}`);

@@ -3,6 +3,9 @@
  * Uses Alpaca's paper trading API for automated stock trades
  */
 
+import { encodeSymbol, validateTicker } from './validation';
+import { fetchWithTimeout } from './http';
+
 const PAPER_API_URL = 'https://paper-api.alpaca.markets';
 const DATA_API_URL = 'https://data.alpaca.markets';
 
@@ -80,6 +83,7 @@ export interface BracketOrderParams {
     qty: number;
     stopLossPercent: number;  // e.g., 0.10 for 10%
     takeProfitPercent: number; // e.g., 0.25 for 25%
+    clientOrderId?: string;
 }
 
 /**
@@ -87,10 +91,10 @@ export interface BracketOrderParams {
  */
 export async function getAccount(): Promise<AlpacaAccount | null> {
     try {
-        const response = await fetch(`${PAPER_API_URL}/v2/account`, {
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/account`, {
             headers: getHeaders(),
             cache: 'no-store'
-        });
+        }, { timeoutMs: 8000, retries: 1 });
 
         if (!response.ok) {
             const error = await response.text();
@@ -110,10 +114,10 @@ export async function getAccount(): Promise<AlpacaAccount | null> {
  */
 export async function getPositions(): Promise<AlpacaPosition[]> {
     try {
-        const response = await fetch(`${PAPER_API_URL}/v2/positions`, {
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/positions`, {
             headers: getHeaders(),
             cache: 'no-store'
-        });
+        }, { timeoutMs: 8000, retries: 1 });
 
         if (!response.ok) {
             const error = await response.text();
@@ -141,10 +145,11 @@ const yahooFinance = new YahooFinance();
 export async function getLatestPrice(symbol: string): Promise<number | null> {
     // 1. Try Alpaca first
     try {
-        const response = await fetch(`${DATA_API_URL}/v2/stocks/${symbol}/quotes/latest?feed=iex`, {
+        const encodedSymbol = encodeSymbol(symbol);
+        const response = await fetchWithTimeout(`${DATA_API_URL}/v2/stocks/${encodedSymbol}/quotes/latest?feed=iex`, {
             headers: getHeaders(),
             cache: 'no-store'
-        });
+        }, { timeoutMs: 8000, retries: 1 });
 
         if (response.ok) {
             const data = await response.json();
@@ -171,36 +176,37 @@ export async function getLatestPrice(symbol: string): Promise<number | null> {
  * Submit a bracket order (market buy with stop loss and take profit)
  */
 export async function submitBracketOrder(params: BracketOrderParams): Promise<AlpacaOrder | null> {
-    const { symbol, qty, stopLossPercent, takeProfitPercent } = params;
+    const { symbol, qty, stopLossPercent, takeProfitPercent, clientOrderId } = params;
+    const validSymbol = validateTicker(symbol);
 
-    if (qty <= 0) {
-        console.error('[Alpaca Trading] Invalid quantity:', qty);
+    if (!validSymbol || !Number.isFinite(qty) || qty <= 0) {
+        console.error('[Alpaca Trading] Invalid bracket order parameters:', symbol, qty);
         return null;
     }
 
     try {
         // Get current price for stop/limit calculations
-        const currentPrice = await getLatestPrice(symbol);
+        const currentPrice = await getLatestPrice(validSymbol);
         if (!currentPrice) {
-            console.error('[Alpaca Trading] Could not get price for', symbol);
+            console.error('[Alpaca Trading] Could not get price for', validSymbol);
             return null;
         }
 
         const stopPrice = Math.round((currentPrice * (1 - stopLossPercent)) * 100) / 100;
         const limitPrice = Math.round((currentPrice * (1 + takeProfitPercent)) * 100) / 100;
 
-        console.log(`[Alpaca Trading] Submitting bracket order for ${symbol}:`);
+        console.log(`[Alpaca Trading] Submitting bracket order for ${validSymbol}:`);
         console.log(`  - Qty: ${qty}`);
         console.log(`  - Current Price: $${currentPrice}`);
         console.log(`  - Stop Loss: $${stopPrice} (-${stopLossPercent * 100}%)`);
         console.log(`  - Take Profit: $${limitPrice} (+${takeProfitPercent * 100}%)`);
 
-        const orderPayload = {
-            symbol: symbol,
+        const orderPayload: Record<string, unknown> = {
+            symbol: validSymbol,
             qty: qty.toString(),
             side: 'buy',
             type: 'market',
-            time_in_force: 'gtc',
+            time_in_force: 'day',
             order_class: 'bracket',
             stop_loss: {
                 stop_price: stopPrice.toString()
@@ -209,13 +215,16 @@ export async function submitBracketOrder(params: BracketOrderParams): Promise<Al
                 limit_price: limitPrice.toString()
             }
         };
+        if (clientOrderId) {
+            orderPayload.client_order_id = clientOrderId.slice(0, 48);
+        }
 
-        const response = await fetch(`${PAPER_API_URL}/v2/orders`, {
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/orders`, {
             method: 'POST',
             headers: getHeaders(),
             body: JSON.stringify(orderPayload),
             cache: 'no-store'
-        });
+        }, { timeoutMs: 10000, retries: 0 });
 
         if (!response.ok) {
             const error = await response.text();
@@ -237,10 +246,10 @@ export async function submitBracketOrder(params: BracketOrderParams): Promise<Al
  */
 export async function getOrders(status: 'open' | 'closed' | 'all' = 'all', limit: number = 50): Promise<AlpacaOrder[]> {
     try {
-        const response = await fetch(`${PAPER_API_URL}/v2/orders?status=${status}&limit=${limit}&direction=desc`, {
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/orders?status=${status}&limit=${limit}&direction=desc`, {
             headers: getHeaders(),
             cache: 'no-store'
-        });
+        }, { timeoutMs: 8000, retries: 1 });
 
         if (!response.ok) {
             const error = await response.text();
@@ -258,24 +267,32 @@ export async function getOrders(status: 'open' | 'closed' | 'all' = 'all', limit
 /**
  * Submit a market sell order (for scale-out partial exits)
  */
-export async function submitMarketSell(symbol: string, qty: number): Promise<AlpacaOrder | null> {
-    if (qty <= 0) return null;
+export async function submitMarketSell(symbol: string, qty: number, clientOrderId?: string): Promise<AlpacaOrder | null> {
+    const validSymbol = validateTicker(symbol);
+    if (!validSymbol || !Number.isFinite(qty) || qty <= 0) return null;
     try {
-        const response = await fetch(`${PAPER_API_URL}/v2/orders`, {
+        const body: Record<string, string> = {
+            symbol: validSymbol,
+            qty: qty.toString(),
+            side: 'sell',
+            type: 'market',
+            time_in_force: 'day',
+        };
+        if (clientOrderId) {
+            body.client_order_id = clientOrderId.slice(0, 48);
+        }
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/orders`, {
             method: 'POST',
             headers: getHeaders(),
-            body: JSON.stringify({
-                symbol, qty: qty.toString(), side: 'sell',
-                type: 'market', time_in_force: 'day',
-            }),
+            body: JSON.stringify(body),
             cache: 'no-store'
-        });
+        }, { timeoutMs: 10000, retries: 0 });
         if (!response.ok) {
             console.error('[Alpaca Trading] Sell error:', await response.text());
             return null;
         }
         const order = await response.json();
-        console.log(`[Alpaca Trading] Sell order submitted: ${symbol} x${qty} -> ${order.id}`);
+        console.log(`[Alpaca Trading] Sell order submitted: ${validSymbol} x${qty} -> ${order.id}`);
         return order;
     } catch (e) {
         console.error('[Alpaca Trading] Failed to submit sell:', e);
@@ -286,24 +303,32 @@ export async function submitMarketSell(symbol: string, qty: number): Promise<Alp
 /**
  * Submit a market buy order (simple, no bracket)
  */
-export async function submitMarketBuy(symbol: string, qty: number): Promise<AlpacaOrder | null> {
-    if (qty <= 0) return null;
+export async function submitMarketBuy(symbol: string, qty: number, clientOrderId?: string): Promise<AlpacaOrder | null> {
+    const validSymbol = validateTicker(symbol);
+    if (!validSymbol || !Number.isFinite(qty) || qty <= 0) return null;
     try {
-        const response = await fetch(`${PAPER_API_URL}/v2/orders`, {
+        const body: Record<string, string> = {
+            symbol: validSymbol,
+            qty: qty.toString(),
+            side: 'buy',
+            type: 'market',
+            time_in_force: 'day',
+        };
+        if (clientOrderId) {
+            body.client_order_id = clientOrderId.slice(0, 48);
+        }
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/orders`, {
             method: 'POST',
             headers: getHeaders(),
-            body: JSON.stringify({
-                symbol, qty: qty.toString(), side: 'buy',
-                type: 'market', time_in_force: 'day',
-            }),
+            body: JSON.stringify(body),
             cache: 'no-store'
-        });
+        }, { timeoutMs: 10000, retries: 0 });
         if (!response.ok) {
             console.error('[Alpaca Trading] Buy error:', await response.text());
             return null;
         }
         const order = await response.json();
-        console.log(`[Alpaca Trading] Buy order submitted: ${symbol} x${qty} -> ${order.id}`);
+        console.log(`[Alpaca Trading] Buy order submitted: ${validSymbol} x${qty} -> ${order.id}`);
         return order;
     } catch (e) {
         console.error('[Alpaca Trading] Failed to submit buy:', e);
@@ -316,10 +341,10 @@ export async function submitMarketBuy(symbol: string, qty: number): Promise<Alpa
  */
 export async function cancelOrder(orderId: string): Promise<boolean> {
     try {
-        const response = await fetch(`${PAPER_API_URL}/v2/orders/${orderId}`, {
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/orders/${encodeURIComponent(orderId)}`, {
             method: 'DELETE',
             headers: getHeaders()
-        });
+        }, { timeoutMs: 8000, retries: 0 });
 
         return response.ok;
     } catch (e) {
@@ -333,10 +358,11 @@ export async function cancelOrder(orderId: string): Promise<boolean> {
  */
 export async function closePosition(symbol: string): Promise<boolean> {
     try {
-        const response = await fetch(`${PAPER_API_URL}/v2/positions/${symbol}`, {
+        const encodedSymbol = encodeSymbol(symbol);
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/positions/${encodedSymbol}`, {
             method: 'DELETE',
             headers: getHeaders()
-        });
+        }, { timeoutMs: 8000, retries: 0 });
 
         return response.ok;
     } catch (e) {
@@ -350,10 +376,10 @@ export async function closePosition(symbol: string): Promise<boolean> {
  */
 export async function isMarketOpen(): Promise<boolean> {
     try {
-        const response = await fetch(`${PAPER_API_URL}/v2/clock`, {
+        const response = await fetchWithTimeout(`${PAPER_API_URL}/v2/clock`, {
             headers: getHeaders(),
             cache: 'no-store'
-        });
+        }, { timeoutMs: 8000, retries: 1 });
 
         if (!response.ok) return false;
 

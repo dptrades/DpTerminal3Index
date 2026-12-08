@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useSearchParams, useRouter, usePathname } from 'next/navigation';
 import { fetchOHLCV } from '../lib/api';
 import { REFRESH_INTERVALS, isMarketActive, getMarketSession, getNextMarketOpen } from '../lib/refresh-utils';
@@ -10,7 +10,6 @@ import { calculateIndicators } from '../lib/indicators';
 import { calculatePriceStats, PriceStats } from '../lib/stats';
 import { OptionRecommendation } from '../lib/options';
 
-// import PriceChart from '../components/PriceChart'; // Removed
 import Sidebar from '../components/Sidebar';
 import LoginOverlay from '../components/LoginOverlay';
 import HighlightStats from '../components/HighlightStats';
@@ -19,12 +18,10 @@ import OptionsSignal from '../components/OptionsSignal';
 import TopOptionsList from '../components/TopOptionsList';
 import DeepDiveContent from '../components/DeepDiveContent';
 import AIAnalysisWidget from '../components/AIAnalysisWidget';
-import HeaderSentiment from '../components/HeaderSentiment';
 import HeaderSignals from '../components/HeaderSignals';
-import HeaderPattern from '../components/HeaderPattern';
-import HeaderAnalyst from '../components/HeaderAnalyst';
 import HeaderFundamentals from '../components/HeaderFundamentals';
 import RefreshClock from '../components/RefreshClock';
+import DataFreshnessBadge, { FreshnessStatus, readFreshnessHeaders } from '../components/DataFreshnessBadge';
 
 import NewsFeed from '../components/NewsFeed';
 import LivePriceDisplay from '../components/LivePriceDisplay';
@@ -32,7 +29,6 @@ import { Loading } from '@/components/ui/Loading';
 import { ErrorMessage } from '@/components/ui/ErrorMessage';
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { Zap, ChevronRight, Activity, RefreshCw, Database } from 'lucide-react';
-import SectorPerformanceWidget from '../components/SectorPerformanceWidget';
 import SectorDetailModal from '../components/SectorDetailModal';
 
 const fetchStockNews = async (symbol: string, trend: 'bullish' | 'bearish' | 'neutral' = 'neutral'): Promise<NewsItem[]> => {
@@ -80,6 +76,8 @@ export default function Dashboard() {
   const [stats, setStats] = useState<PriceStats | null>(null);
   const [analysis, setAnalysis] = useState<any>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const [dataFreshness, setDataFreshness] = useState<FreshnessStatus>('CACHED');
+  const [dataSource, setDataSource] = useState<string | null>(null);
 
   // Initialize from localStorage if available, otherwise default to SPY
   const [symbol, setSymbol] = useState('SPY');
@@ -87,15 +85,13 @@ export default function Dashboard() {
   const [stockInput, setStockInput] = useState('SPY');
   const [refreshTrigger, setRefreshTrigger] = useState(0); // For manual refresh
   const [priceRefreshKey, setPriceRefreshKey] = useState(0); // Synchronized 60s price timer for header + deep dive
+  const manualRefreshPendingRef = useRef(false);
 
-  // Countdown Timers (seconds)
-  const [dataCountdown, setDataCountdown] = useState(900); // 15m Master Clock for all widgets
-
-  const handleManualRefresh = () => {
+  const handleManualRefresh = useCallback(() => {
+    manualRefreshPendingRef.current = true;
     setRefreshTrigger(prev => prev + 1);
     setPriceRefreshKey(prev => prev + 1); // Also sync price on manual refresh
-    setDataCountdown(900);
-  };
+  }, []);
 
   // Load initial symbol from localStorage on mount (client-side only)
   // Initial symbol loading logic moved to combined effect below to prevent race conditions
@@ -289,17 +285,27 @@ export default function Dashboard() {
           }
 
           // Fetch News, Analyst & Conviction Concurrent
-          const [newsItems, analystItems, convictionRes] = await Promise.all([
+          const isManual = manualRefreshPendingRef.current;
+          manualRefreshPendingRef.current = false;
+          const convictionUrl = `/api/conviction/${targetSymbol.toLowerCase()}${isManual ? '?refresh=true' : ''}`;
+
+          const [newsItems, analystItems, convictionPayload] = await Promise.all([
             fetchStockNews(targetSymbol, trend),
             fetchAnalystRatings(targetSymbol),
-            fetch(`/api/conviction/${targetSymbol.toLowerCase()}`).then(r => r.ok ? r.json() : null)
+            fetch(convictionUrl).then(async (r) => {
+              if (!r.ok) return null;
+              return { json: await r.json(), meta: readFreshnessHeaders(r) };
+            })
           ]);
           
           if (!ignore) {
             setNews(newsItems);
             setAnalystData(analystItems);
-            if (convictionRes) {
-              setAnalysis(convictionRes);
+            if (convictionPayload) {
+              setAnalysis(convictionPayload.json);
+              setLastUpdated(convictionPayload.meta.updatedAt);
+              setDataFreshness(convictionPayload.meta.freshness);
+              setDataSource(convictionPayload.meta.source || convictionPayload.json?.analysis?.dataSource || null);
             }
           }
         }
@@ -319,28 +325,12 @@ export default function Dashboard() {
     // 1. Synchronized Price Refresh (60s) — background only
     const priceInterval = setInterval(() => {
       if (document.hidden || ignore || !isMarketActive()) return;
-      
       setPriceRefreshKey(pk => pk + 1);
     }, 60000);
-
-    // 2. Master Dashboard Refresh (15 Minutes) - Drives all widgets
-    const masterInterval = setInterval(() => {
-      if (document.hidden || ignore || !isMarketActive()) return;
-
-      setDataCountdown(prev => {
-        if (prev <= 1) {
-          console.log('[Auto-Refresh] Master Refresh (15m)...');
-          handleManualRefresh();
-          return 900;
-        }
-        return prev - 1;
-      });
-    }, 1000);
 
     return () => {
       ignore = true;
       clearInterval(priceInterval);
-      clearInterval(masterInterval);
     };
   }, [symbol, interval, isAuthenticated, refreshTrigger]);
 
@@ -381,50 +371,59 @@ export default function Dashboard() {
 
   useEffect(() => {
     let ignore = false;
+    const controller = new AbortController();
+
     const fetchSignal = async () => {
-      // Clear old data immediately to prevent stale UI during load
       setOptionsSignal(null);
       setTop3Options([]);
-      
+
       if (latest && stats && latest.atr14 && analysis) {
         try {
-          // 1. Fetch Option Signal via API
-          const sigRes = await fetch('/api/options/signal', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              currentPrice: latest.close,
-              atr: latest.atr14,
-              trend: currentTrend,
-              rsi: latest.rsi14 || 50,
-              ema50: latest.ema50,
-              indicators: latest,
-              symbol: symbol,
-              fundamentalConfirmations: analystData.filter(a => a.sentiment === (currentTrend === 'bullish' ? 'positive' : 'negative')).length,
-              socialConfirmations: Math.floor(Math.abs(sentimentScore - 50) / 15) + 1,
-              allTimeframes: analysis.analysis.timeframes
-            })
-          });
-          if (sigRes.ok && !ignore) {
+          const [sigRes, topRes] = await Promise.all([
+            fetch('/api/options/signal', {
+              method: 'POST',
+              signal: controller.signal,
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                currentPrice: latest.close,
+                atr: latest.atr14,
+                trend: currentTrend,
+                rsi: latest.rsi14 || 50,
+                ema50: latest.ema50,
+                indicators: latest,
+                symbol: symbol,
+                fundamentalConfirmations: analystData.filter(a => a.sentiment === (currentTrend === 'bullish' ? 'positive' : 'negative')).length,
+                socialConfirmations: Math.floor(Math.abs(sentimentScore - 50) / 15) + 1,
+                allTimeframes: analysis.analysis.timeframes
+              })
+            }),
+            symbol
+              ? fetch(`/api/options/discovery?symbol=${encodeURIComponent(symbol)}&price=${latest.close}&trend=${currentTrend}&rsi=${latest.rsi14 || 50}`, { signal: controller.signal })
+              : Promise.resolve(null),
+          ]);
+
+          if (ignore) return;
+
+          if (sigRes.ok) {
             const sig = await sigRes.json();
-            setOptionsSignal(sig);
+            if (!ignore) setOptionsSignal(sig);
           }
 
-          // 2. Fetch Top 3 Options via API
-          if (symbol && !ignore) {
-            const topRes = await fetch(`/api/options/discovery?symbol=${symbol}&price=${latest.close}&trend=${currentTrend}&rsi=${latest.rsi14 || 50}`);
-            if (topRes.ok && !ignore) {
-              const top = await topRes.json();
-              setTop3Options(top);
-            }
+          if (topRes && topRes.ok) {
+            const top = await topRes.json();
+            if (!ignore) setTop3Options(top);
           }
-        } catch (e) {
+        } catch (e: unknown) {
+          if ((e as Error)?.name === 'AbortError') return;
           if (!ignore) console.error('Failed to fetch options data from server:', e);
         }
       }
     };
     fetchSignal();
-    return () => { ignore = true; };
+    return () => {
+      ignore = true;
+      controller.abort();
+    };
   }, [latest, stats, currentTrend, analystData.length, sentimentScore, symbol, refreshTrigger, analysis]);
 
   if (isAuthenticated === null) return <Loading message="Authenticating session..." />;
@@ -529,13 +528,18 @@ export default function Dashboard() {
                     showStatusBadge={true}
                   />
                   {lastUpdated && (
-                    <div className="flex items-center gap-3 mt-1">
-                      <span className="text-[10px] text-gray-400 font-mono">
-                        Last Updated: {lastUpdated.toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                      </span>
+                    <div className="flex items-center gap-2 mt-1 flex-wrap">
+                      <DataFreshnessBadge
+                        compact
+                        updatedAt={lastUpdated}
+                        freshness={dataFreshness}
+                        source={dataSource}
+                        onRefresh={handleManualRefresh}
+                        refreshing={loading}
+                      />
                       <div className="flex items-center gap-2 px-2 py-0.5 bg-gray-800/50 rounded-full border border-gray-700/50">
                         <span className="text-[9px] text-gray-400 uppercase tracking-tighter font-bold">Refresh</span>
-                        <RefreshClock countdown={dataCountdown} total={900} size="xs" color="#3B82F6" />
+                        <RefreshClock total={900} size="xs" color="#3B82F6" isActive={isMarketActive} onComplete={handleManualRefresh} resetKey={refreshTrigger} />
                       </div>
                     </div>
                   )}
@@ -553,6 +557,8 @@ export default function Dashboard() {
 
           {loading ? (
             <Loading message="Fetching dashboard data..." />
+          ) : error ? (
+            <ErrorMessage title="Dashboard Error" message={error} onRetry={handleManualRefresh} />
           ) : (
             <div className="space-y-6">
 

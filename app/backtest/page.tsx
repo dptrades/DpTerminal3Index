@@ -91,9 +91,11 @@ function EquityCurveChart({ data }: { data: DailyEquityPoint[] }) {
     const allValues = data.flatMap(d => [d.equity, d.benchmarkValue]);
     const minVal = Math.min(...allValues) * 0.98;
     const maxVal = Math.max(...allValues) * 1.02;
+    const range = maxVal - minVal || 1;
+    const denom = Math.max(1, data.length - 1);
 
-    const xScale = (i: number) => padding.left + (i / (data.length - 1)) * chartW;
-    const yScale = (v: number) => padding.top + chartH - ((v - minVal) / (maxVal - minVal)) * chartH;
+    const xScale = (i: number) => padding.left + (i / denom) * chartW;
+    const yScale = (v: number) => padding.top + chartH - ((v - minVal) / range) * chartH;
 
     const equityPath = data.map((d, i) => `${i === 0 ? 'M' : 'L'}${xScale(i)},${yScale(d.equity)}`).join(' ');
     const benchPath = data.map((d, i) => `${i === 0 ? 'M' : 'L'}${xScale(i)},${yScale(d.benchmarkValue)}`).join(' ');
@@ -149,7 +151,8 @@ function DrawdownChart({ data }: { data: DailyEquityPoint[] }) {
     const chartH = height - padding.top - padding.bottom;
 
     const maxDD = Math.max(...data.map(d => d.drawdownPct), 1);
-    const xScale = (i: number) => padding.left + (i / (data.length - 1)) * chartW;
+    const denom = Math.max(1, data.length - 1);
+    const xScale = (i: number) => padding.left + (i / denom) * chartW;
     const yScale = (v: number) => padding.top + (v / maxDD) * chartH;
 
     const areaPath = data.map((d, i) => `${i === 0 ? 'M' : 'L'}${xScale(i)},${yScale(d.drawdownPct)}`).join(' ')
@@ -174,7 +177,6 @@ export default function BacktestPage() {
     const [showConfig, setShowConfig] = useState(false);
     const [showTrades, setShowTrades] = useState(false);
     const [tradeSort, setTradeSort] = useState<'date' | 'pnl'>('date');
-    const [pastResults, setPastResults] = useState<BacktestResult[]>([]);
 
     // Config form state
     const [startDate, setStartDate] = useState('2024-01-01');
@@ -192,13 +194,6 @@ export default function BacktestPage() {
     const [enableCashMode, setEnableCashMode] = useState(true);
     const [enableSymbolBlacklist, setEnableSymbolBlacklist] = useState(true);
     const [scanDaily, setScanDaily] = useState(true);
-
-    useEffect(() => {
-        fetch('/api/backtest/results')
-            .then(r => r.json())
-            .then(data => { if (Array.isArray(data)) setPastResults(data); })
-            .catch(() => {});
-    }, []);
 
     const runBacktest = useCallback(async () => {
         setLoading(true);
@@ -227,12 +222,15 @@ export default function BacktestPage() {
                     scanDaily,
                 }),
             });
+            if (res.status === 401) {
+                setError('Authentication required — please sign in first.');
+                return;
+            }
             const data = await res.json();
-            if (data.error) {
-                setError(data.error);
+            if (!res.ok || data.error) {
+                setError(data.error || `Backtest failed (${res.status})`);
             } else {
                 setResult(data);
-                setPastResults(prev => [data, ...prev.filter(r => r.id !== data.id)]);
             }
         } catch (err: any) {
             setError(err.message || 'Failed to run backtest');
@@ -435,9 +433,9 @@ export default function BacktestPage() {
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                             <MetricCard
                                 label="Profit Factor"
-                                value={m.profitFactor === Infinity ? '∞' : m.profitFactor.toFixed(2)}
-                                sub={m.profitFactor > 1.5 ? 'Strong' : m.profitFactor > 1 ? 'Marginal' : 'Losing'}
-                                positive={m.profitFactor > 1.5 ? true : m.profitFactor < 1 ? false : null}
+                                value={m.profitFactor == null || !Number.isFinite(m.profitFactor) ? '∞' : m.profitFactor.toFixed(2)}
+                                sub={m.profitFactor == null || !Number.isFinite(m.profitFactor) || m.profitFactor > 1.5 ? 'Strong' : m.profitFactor > 1 ? 'Marginal' : 'Losing'}
+                                positive={m.profitFactor == null || !Number.isFinite(m.profitFactor) || m.profitFactor > 1.5 ? true : m.profitFactor < 1 ? false : null}
                             />
                             <MetricCard
                                 label="Avg Winner"

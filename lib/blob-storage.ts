@@ -1,41 +1,76 @@
 import { put, list, get } from '@vercel/blob';
-import fs from 'fs';
+import fs from 'fs/promises';
 import path from 'path';
 
 // Helper to check if Vercel Blob token is configured
 export const isBlobConfigured = (): boolean => {
-    return Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+    // Only use Vercel Blob storage when running in production/Vercel environments.
+    // Locally (localhost/dev), we use local file system storage (fs) to keep local states
+    // and manual trades separate from production cloud deployments.
+    return Boolean(process.env.BLOB_READ_WRITE_TOKEN) && process.env.VERCEL === '1';
 };
 
-/**
- * Saves data to Vercel Blob or falls back to local file system
- */
-export async function saveToBlob(pathname: string, data: any): Promise<string | null> {
+// In-process per-pathname async mutex to serialize read-modify-write and save operations
+const storageLocks = new Map<string, Promise<unknown>>();
+
+export async function withStorageLock<T>(pathname: string, fn: () => Promise<T>): Promise<T> {
+    const prev = storageLocks.get(pathname) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+        () => undefined,
+        () => undefined
+    );
+    storageLocks.set(pathname, tail);
+    try {
+        return await run;
+    } finally {
+        if (storageLocks.get(pathname) === tail) {
+            storageLocks.delete(pathname);
+        }
+    }
+}
+
+async function writeLocalAtomic(pathname: string, jsonString: string): Promise<string | null> {
+    try {
+        const localPath = path.join(process.cwd(), pathname);
+        const dir = path.dirname(localPath);
+        await fs.mkdir(dir, { recursive: true });
+        const tmpPath = `${localPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+        await fs.writeFile(tmpPath, jsonString, 'utf-8');
+        await fs.rename(tmpPath, localPath);
+        console.log(`[Storage] Saved locally (atomic) to ${pathname}`);
+        return `file://${localPath}`;
+    } catch (e) {
+        console.error(`[Storage] Local write failed for ${pathname}:`, e);
+        return null;
+    }
+}
+
+async function readLocal<T>(pathname: string): Promise<{ found: boolean; data?: T }> {
+    try {
+        const localPath = path.join(process.cwd(), pathname);
+        const content = await fs.readFile(localPath, 'utf-8');
+        return { found: true, data: JSON.parse(content) as T };
+    } catch (e: unknown) {
+        if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            console.error(`[Storage] Local read failed for ${pathname}:`, e);
+        }
+        return { found: false };
+    }
+}
+
+async function saveToBlobUnlocked(pathname: string, data: unknown): Promise<string | null> {
     const jsonString = JSON.stringify(data, null, 2);
 
     if (!isBlobConfigured()) {
-        // Fallback to local file system
-        try {
-            const localPath = path.join(process.cwd(), pathname);
-            const dir = path.dirname(localPath);
-            if (!fs.existsSync(dir)) {
-                fs.mkdirSync(dir, { recursive: true });
-            }
-            fs.writeFileSync(localPath, jsonString, 'utf-8');
-            console.log(`[Storage] Saved locally to ${pathname}`);
-            return `file://${localPath}`;
-        } catch (e) {
-            console.error(`[Storage] Local write failed for ${pathname}:`, e);
-            return null;
-        }
+        return writeLocalAtomic(pathname, jsonString);
     }
 
-    // Vercel Blob write
     try {
         const result = await put(pathname, jsonString, {
-            access: 'private', // Support private Blob stores
-            addRandomSuffix: false, // keeps the file URL static and deterministic
-            allowOverwrite: true // Allow overwriting existing files
+            access: 'private',
+            addRandomSuffix: false,
+            allowOverwrite: true,
         });
         console.log(`[Storage] Uploaded to Vercel Blob: ${pathname} -> ${result.url}`);
         return result.url;
@@ -45,54 +80,70 @@ export async function saveToBlob(pathname: string, data: any): Promise<string | 
     }
 }
 
-/**
- * Reads data from Vercel Blob or falls back to local file system
- */
-export async function getFromBlob<T>(pathname: string, fallback: T): Promise<T> {
+async function getFromBlobUnlocked<T>(pathname: string, fallback: T): Promise<T> {
     if (!isBlobConfigured()) {
-        // Fallback to local file system
-        try {
-            const localPath = path.join(process.cwd(), pathname);
-            if (fs.existsSync(localPath)) {
-                const content = fs.readFileSync(localPath, 'utf-8');
-                return JSON.parse(content) as T;
-            }
-        } catch (e) {
-            console.error(`[Storage] Local read failed for ${pathname}:`, e);
-        }
-        return fallback;
+        const local = await readLocal<T>(pathname);
+        return local.found ? (local.data as T) : fallback;
     }
 
-    // Vercel Blob read
     try {
-        const { blobs } = await list();
-        // Match the pathname exactly
-        const found = blobs.find(b => b.pathname === pathname);
-        if (!found) {
+        // Paginate with prefix filter so >1,000 blobs never hides exact pathname
+        let cursor: string | undefined;
+        let foundUrl: string | null = null;
+        do {
+            const page = await list({ prefix: pathname, limit: 100, cursor });
+            const match = page.blobs.find(b => b.pathname === pathname);
+            if (match) {
+                foundUrl = match.url;
+                break;
+            }
+            cursor = page.hasMore ? page.cursor : undefined;
+        } while (cursor);
+
+        if (!foundUrl) {
             console.log(`[Storage] Pathname ${pathname} not found in Vercel Blob storage, returning fallback`);
             return fallback;
         }
-        
-        // Retrieve raw JSON from URL using get() for secure/private authentication
-        const result = await get(found.url, { access: 'private' });
+
+        const result = await get(foundUrl, { access: 'private' });
         if (!result) {
-            throw new Error(`Blob not found at URL: ${found.url}`);
+            throw new Error(`Blob not found at URL: ${foundUrl}`);
         }
         const res = new Response(result.stream);
-        return await res.json() as T;
+        return (await res.json()) as T;
     } catch (e) {
         console.error(`[Storage] Vercel Blob read failed for ${pathname}, using local fallback:`, e);
-        
-        // Final fallback to local filesystem if network or blob API fails
-        try {
-            const localPath = path.join(process.cwd(), pathname);
-            if (fs.existsSync(localPath)) {
-                const content = fs.readFileSync(localPath, 'utf-8');
-                return JSON.parse(content) as T;
-            }
-        } catch (localErr) {
-            console.error(`[Storage] Local fallback read failed for ${pathname}:`, localErr);
-        }
-        return fallback;
+        const local = await readLocal<T>(pathname);
+        return local.found ? (local.data as T) : fallback;
     }
+}
+
+/**
+ * Saves data to Vercel Blob or atomically to local filesystem (serialized per pathname).
+ */
+export async function saveToBlob(pathname: string, data: unknown): Promise<string | null> {
+    return withStorageLock(pathname, () => saveToBlobUnlocked(pathname, data));
+}
+
+/**
+ * Reads data from Vercel Blob or local filesystem.
+ */
+export async function getFromBlob<T>(pathname: string, fallback: T): Promise<T> {
+    return getFromBlobUnlocked(pathname, fallback);
+}
+
+/**
+ * Performs a serialized read-modify-write update on a JSON blob/file.
+ */
+export async function updateBlobAtomic<T>(
+    pathname: string,
+    fallback: T,
+    updater: (current: T) => T | Promise<T>
+): Promise<T> {
+    return withStorageLock(pathname, async () => {
+        const current = await getFromBlobUnlocked(pathname, fallback);
+        const updated = await updater(current);
+        await saveToBlobUnlocked(pathname, updated);
+        return updated;
+    });
 }

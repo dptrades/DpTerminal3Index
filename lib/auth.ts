@@ -4,24 +4,33 @@ import { NextRequest, NextResponse } from "next/server";
 import fs from 'fs/promises';
 import path from 'path';
 import { env } from "./env";
+import { escapeCsvField, parseCsvLine } from "./validation";
 
-const SECRET_KEY = env.JWT_SECRET || "";
-const key = new TextEncoder().encode(SECRET_KEY);
+function getJwtKey(): Uint8Array {
+    const secret = process.env.JWT_SECRET || env.JWT_SECRET;
+    if (!secret) {
+        throw new Error('JWT_SECRET environment variable is required');
+    }
+    return new TextEncoder().encode(secret);
+}
 
 export const SESSION_EXPIRY_MS = 4 * 60 * 60 * 1000; // 4 hours
 
-export async function encrypt(payload: any) {
-    return await new SignJWT(payload)
+export async function encrypt(payload: Record<string, unknown>) {
+    return await new SignJWT({ ...payload, typ: "session" })
         .setProtectedHeader({ alg: "HS256" })
         .setIssuedAt()
         .setExpirationTime("4h")
-        .sign(key);
+        .sign(getJwtKey());
 }
 
 export async function decrypt(input: string): Promise<any> {
-    const { payload } = await jwtVerify(input, key, {
+    const { payload } = await jwtVerify(input, getJwtKey(), {
         algorithms: ["HS256"],
     });
+    if (payload.typ !== "session" || !payload.user) {
+        throw new Error("Invalid session token type");
+    }
     return payload;
 }
 
@@ -41,8 +50,14 @@ export async function login(user: { name: string; email: string }) {
 }
 
 export async function logout() {
-    // Destroy the session
-    (await cookies()).set("session", "", { expires: new Date(0) });
+    // Destroy the session with matching cookie flags
+    (await cookies()).set("session", "", {
+        expires: new Date(0),
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: 'lax',
+        path: '/'
+    });
 }
 
 export async function getSession() {
@@ -62,11 +77,11 @@ export const SIGNUP_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
  * This carries user data from the "Info" step to the "Verify" step statelessly.
  */
 export async function createSignupToken(data: { email: string; name: string }) {
-    return await new SignJWT(data)
+    return await new SignJWT({ ...data, typ: "signup" })
         .setProtectedHeader({ alg: "HS256" })
         .setIssuedAt()
         .setExpirationTime("10m")
-        .sign(key);
+        .sign(getJwtKey());
 }
 
 /**
@@ -74,11 +89,18 @@ export async function createSignupToken(data: { email: string; name: string }) {
  */
 export async function verifySignupToken(token: string) {
     try {
-        const { payload } = await jwtVerify(token, key, {
+        const { payload } = await jwtVerify(token, getJwtKey(), {
             algorithms: ["HS256"],
         });
+        if (
+            payload.typ !== "signup" ||
+            typeof payload.email !== "string" ||
+            typeof payload.name !== "string"
+        ) {
+            return null;
+        }
         return payload as { email: string; name: string };
-    } catch (error) {
+    } catch {
         return null;
     }
 }
@@ -91,14 +113,19 @@ export async function getUsersFromCSV() {
         const dataDir = path.join(process.cwd(), 'data');
         const filePath = path.join(dataDir, 'users.csv');
 
-        // 1. Try local filesystem first (works on local dev)
+        // On Vercel, prefer GitHub remote CSV first so bundled files never shadow updates
+        if (process.env.VERCEL === '1') {
+            const githubContent = await fetchFromGitHub();
+            if (githubContent) return parseCSV(githubContent);
+        }
+
+        // Local filesystem fallback
         try {
             const content = await fs.readFile(filePath, 'utf-8');
             return parseCSV(content);
         } catch (e: any) {
-            // 2. Fallback to GitHub on Vercel or if local file is missing
             if (process.env.VERCEL || e.code === 'ENOENT') {
-                console.log('[Auth] Local CSV missing or Vercel env, attempting GitHub fallback...');
+                console.log('[Auth] Local CSV missing, attempting GitHub fallback...');
                 const githubContent = await fetchFromGitHub();
                 if (githubContent) return parseCSV(githubContent);
             }
@@ -111,13 +138,13 @@ export async function getUsersFromCSV() {
 }
 
 function parseCSV(content: string) {
-    const lines = content.trim().split('\n');
+    const lines = content.trim().split(/\r?\n/);
     if (lines.length <= 1) return [];
 
-    const headers = lines[0].split(',');
-    return lines.slice(1).map(line => {
-        const values = line.split(',');
-        const user: any = {};
+    const headers = parseCsvLine(lines[0]);
+    return lines.slice(1).filter(Boolean).map(line => {
+        const values = parseCsvLine(line);
+        const user: Record<string, string | undefined> = {};
         headers.forEach((header, i) => {
             const key = header.trim().toLowerCase();
             user[key] = values[i];
@@ -140,7 +167,8 @@ async function fetchFromGitHub() {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/vnd.github.v3+json'
             },
-            cache: 'no-store'
+            cache: 'no-store',
+            signal: AbortSignal.timeout(8000),
         });
 
         if (res.ok) {
@@ -176,7 +204,8 @@ async function syncToGitHub(csvContent: string) {
                 headers: {
                     Authorization: `Bearer ${token}`,
                     Accept: 'application/vnd.github.v3+json'
-                }
+                },
+                signal: AbortSignal.timeout(8000),
             });
             if (res.ok) {
                 const data = await res.json();
@@ -198,7 +227,8 @@ async function syncToGitHub(csvContent: string) {
                 message: `Update user data: ${new Date().toISOString()}`,
                 content: Buffer.from(csvContent).toString('base64'),
                 sha: sha // Include if file exists
-            })
+            }),
+            signal: AbortSignal.timeout(8000),
         });
 
         if (res.ok) {
@@ -230,16 +260,22 @@ export async function saveUser(user: { name: string; email: string }) {
             users.push(userData);
         }
 
-        // Convert back to CSV
+        // Convert back to RFC-4180 CSV with formula-injection neutralization
         const headers = ['Name', 'Email', 'LastLogin'];
         const csvContent = [
             headers.join(','),
-            ...users.map(u => [u.name, u.email, u.lastlogin || u.lastLogin].join(','))
+            ...users.map((u: any) =>
+                [
+                    escapeCsvField(u.name),
+                    escapeCsvField(u.email),
+                    escapeCsvField(u.lastlogin || u.lastLogin || ''),
+                ].join(',')
+            )
         ].join('\n');
 
-        // 1. Always attempt GitHub sync (primary storage on Vercel)
-        syncToGitHub(csvContent).catch(err => {
-            console.error('[Sync] Background sync failed:', err);
+        // 1. Await GitHub sync so serverless execution doesn't terminate before write completes
+        await syncToGitHub(csvContent).catch(err => {
+            console.error('[Sync] GitHub sync failed:', err);
         });
 
         // 2. Only write to local filesystem if NOT on Vercel

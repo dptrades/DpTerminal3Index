@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import Sidebar from '@/components/Sidebar';
 import LoginOverlay from '@/components/LoginOverlay';
+import DataFreshnessBadge, { FreshnessStatus, readFreshnessHeaders } from '@/components/DataFreshnessBadge';
 import { ChevronRight } from 'lucide-react';
 import type { ConvictionStock } from '@/types/stock';
 
@@ -16,6 +17,9 @@ export default function SectorPage() {
     const [sectors, setSectors] = useState<SectorGroup[]>([]);
     const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
     const [loading, setLoading] = useState(true);
+    const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+    const [freshness, setFreshness] = useState<FreshnessStatus>('CACHED');
+    const [dataSource, setDataSource] = useState<string | null>(null);
     const [isSidebarOpen, setIsSidebarOpen] = useState(true);
 
     // Persistence: Load sidebar state on mount
@@ -31,38 +35,41 @@ export default function SectorPage() {
         localStorage.setItem('sidebarExpanded', isSidebarOpen.toString());
     }, [isSidebarOpen]);
 
+    const runScan = useCallback(async (forceRefresh = false) => {
+        setLoading(true);
+        try {
+            const url = forceRefresh ? '/api/conviction?all=true&refresh=true' : '/api/conviction?all=true';
+            const res = await fetch(url);
+            if (!res.ok) throw new Error('API Error');
+            const meta = readFreshnessHeaders(res);
+            const allStocks: ConvictionStock[] = await res.json();
+
+            // Group by Sector
+            const groups: Record<string, ConvictionStock[]> = {};
+            allStocks.forEach(stock => {
+                const sector = stock.sector || 'Other';
+                if (!groups[sector]) groups[sector] = [];
+                groups[sector].push(stock);
+            });
+
+            // Convert to array and sort each group by performance (Change %)
+            const sectorList = Object.keys(groups).map(name => ({
+                name,
+                stocks: groups[name].sort((a, b) => b.change24h - a.change24h)
+            }));
+
+            setSectors(sectorList.sort((a, b) => a.name.localeCompare(b.name)));
+            setLastUpdated(meta.updatedAt);
+            setFreshness(meta.freshness);
+            setDataSource(meta.source);
+        } catch (e) {
+            console.error("Failed to fetch sectors", e);
+        } finally {
+            setLoading(false);
+        }
+    }, []);
+
     useEffect(() => {
-        const runScan = async () => {
-            setLoading(true);
-            try {
-                const res = await fetch('/api/conviction?all=true');
-                if (!res.ok) throw new Error('API Error');
-                const allStocks: ConvictionStock[] = await res.json();
-
-                // Group by Sector
-                const groups: Record<string, ConvictionStock[]> = {};
-                allStocks.forEach(stock => {
-                    const sector = stock.sector || 'Other';
-                    if (!groups[sector]) groups[sector] = [];
-                    groups[sector].push(stock);
-                });
-
-                // Convert to array and sort each group by performance (Change %)
-                const sectorList = Object.keys(groups).map(name => ({
-                    name,
-                    stocks: groups[name].sort((a, b) => b.change24h - a.change24h)
-                }));
-
-                // Optional: Sort sectors by alphabet or average performance? 
-                // Alphabetical for now is fine, or custom order.
-                setSectors(sectorList.sort((a, b) => a.name.localeCompare(b.name)));
-            } catch (e) {
-                console.error("Failed to fetch sectors", e);
-            } finally {
-                setLoading(false);
-            }
-        };
-
         const checkSession = async () => {
             try {
                 const res = await fetch('/api/auth/session');
@@ -72,8 +79,8 @@ export default function SectorPage() {
             }
         };
         checkSession();
-        runScan();
-    }, []);
+        runScan(false);
+    }, [runScan]);
 
     if (isAuthenticated === null) return null;
 
@@ -120,11 +127,20 @@ export default function SectorPage() {
                 )}
 
                 <div className="flex-1 p-6 flex flex-col overflow-hidden">
-                    <header className="mb-6">
-                        <h2 className="text-3xl font-bold tracking-tight text-purple-400">Sector Heatmap</h2>
-                        <p className="text-sm text-gray-100 mt-1">
-                            Market Performance by Sector • Top Gainers & Losers
-                        </p>
+                    <header className="mb-6 flex flex-wrap items-start justify-between gap-4">
+                        <div>
+                            <h2 className="text-3xl font-bold tracking-tight text-purple-400">Sector Heatmap</h2>
+                            <p className="text-sm text-gray-100 mt-1">
+                                Market Performance by Sector • Top Gainers & Losers
+                            </p>
+                        </div>
+                        <DataFreshnessBadge
+                            updatedAt={lastUpdated}
+                            freshness={freshness}
+                            source={dataSource}
+                            onRefresh={() => runScan(true)}
+                            refreshing={loading}
+                        />
                     </header>
 
                     <div className="flex-1 overflow-y-auto pr-2 pb-6">

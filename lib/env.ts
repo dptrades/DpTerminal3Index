@@ -109,7 +109,8 @@ export function validateEnv(): { valid: boolean; missing: string[] } {
         'ALPACA_API_SECRET',
         'JWT_SECRET',
         'TRADER_ACCESS_KEY',
-        'FINNHUB_API_KEY'
+        'FINNHUB_API_KEY',
+        'CRON_SECRET'
     ];
 
     const missing: string[] = [];
