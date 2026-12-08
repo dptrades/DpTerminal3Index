@@ -5,7 +5,7 @@ import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import SidebarInternals from './SidebarInternals';
-import { Search, Activity, Clock, Zap, BarChart2, Hash, Newspaper, TrendingUp, TrendingDown, ChevronLeft, ChevronRight, Terminal } from 'lucide-react';
+import { Search, Activity, Clock, Zap, BarChart2, Hash, Newspaper, TrendingUp, TrendingDown, ChevronLeft, ChevronRight, Terminal, LogOut } from 'lucide-react';
 import NotificationBell from './NotificationBell';
 import { IndicatorData } from '../types/financial';
 import { PriceStats } from '../lib/stats';
@@ -243,14 +243,26 @@ export default function Sidebar({
                 <SidebarInternals onSectorClick={onSectorClick} isOpen={isOpen} refreshTrigger={refreshTrigger} />
             </div>
 
-            {/* Footer: Source & Timestamp */}
-            <div className="p-3 border-t border-gray-800 bg-gray-900/50 text-center">
-                <p className="text-[9px] text-gray-300 font-mono mb-0.5">
-                    Source: Schwab / Alpaca / Public / Finnhub
-                </p>
-                <p className="text-[9px] text-gray-400 font-mono">
-                    Updated: {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                </p>
+            {/* Footer: Source, Timestamp & Sign Out */}
+            <div className="p-3 border-t border-gray-800 bg-gray-900/50 text-center space-y-2">
+                <button
+                    onClick={async () => {
+                        await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+                        window.location.assign('/login');
+                    }}
+                    className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-300 hover:text-rose-300 bg-gray-800/70 hover:bg-rose-500/15 border border-gray-700 hover:border-rose-500/30 transition"
+                >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Sign Out
+                </button>
+                <div>
+                    <p className="text-[9px] text-gray-300 font-mono mb-0.5">
+                        Source: Schwab / Alpaca / Public / Finnhub
+                    </p>
+                    <p className="text-[9px] text-gray-400 font-mono">
+                        Updated: {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </p>
+                </div>
             </div>
         </aside>
     );

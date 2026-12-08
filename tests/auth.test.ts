@@ -6,6 +6,7 @@ import {
   verifyCronAuth,
   verifyMutationAuth,
 } from '@/lib/api-auth';
+import { edgeSafeEqual, sanitizeNextPath } from '@/lib/auth-utils';
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -110,5 +111,28 @@ describe('verifyCronAuth & verifyAdminAuth', () => {
     );
     expect(okAdmin).toBeNull();
     expect(okCron).toBeNull();
+  });
+});
+
+describe('sanitizeNextPath & edgeSafeEqual', () => {
+  it('accepts safe relative paths and rejects open redirects or /login loops', () => {
+    expect(sanitizeNextPath('/picks')).toBe('/picks');
+    expect(sanitizeNextPath('/paper-trade?tab=open')).toBe('/paper-trade?tab=open');
+    expect(sanitizeNextPath('//evil.com')).toBe('/');
+    expect(sanitizeNextPath('/\\evil.com')).toBe('/');
+    expect(sanitizeNextPath('https://evil.com')).toBe('/');
+    expect(sanitizeNextPath('javascript:alert(1)')).toBe('/');
+    expect(sanitizeNextPath('/login')).toBe('/');
+    expect(sanitizeNextPath('/login?next=/picks')).toBe('/');
+    expect(sanitizeNextPath(null)).toBe('/');
+  });
+
+  it('compares secrets safely in Edge runtime without leaking length mismatches', () => {
+    expect(edgeSafeEqual('alpha-123', 'alpha-123')).toBe(true);
+    expect(edgeSafeEqual('alpha-123', 'alpha-124')).toBe(false);
+    expect(edgeSafeEqual('alpha-123', 'alpha-12')).toBe(false);
+    expect(edgeSafeEqual('', 'alpha')).toBe(false);
+    expect(edgeSafeEqual(null, 'alpha')).toBe(false);
+    expect(edgeSafeEqual(undefined, undefined)).toBe(false);
   });
 });

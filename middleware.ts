@@ -1,55 +1,58 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { jwtVerify } from 'jose';
+import { edgeSafeEqual, sanitizeNextPath } from '@/lib/auth-utils';
 
 const STATIC_ASSET_REGEX = /\.(?:ico|png|jpg|jpeg|svg|webp|gif|css|js|map|woff2?|ttf|txt|xml)$/i;
 
-function isProtectedApiRequest(pathname: string, method: string): boolean {
-    if (pathname.startsWith('/api/admin')) return true;
-    if (pathname.startsWith('/api/auto-trade')) return true;
-    if (pathname.startsWith('/api/paper-trade') && method !== 'GET') return true;
-    if (pathname.startsWith('/api/backtest/run')) return true;
-    if (pathname.startsWith('/api/exit-monitor') && method !== 'GET') return true;
-    if (pathname.startsWith('/api/forward-test') && method !== 'GET') return true;
-    if (pathname.startsWith('/api/scorecard') && method !== 'GET') return true;
-    return false;
+function extractBearerToken(headerValue: string | null): string | null {
+    if (!headerValue) return null;
+    const match = headerValue.match(/^Bearer\s+(.+)$/i);
+    return match ? match[1].trim() : null;
+}
+
+function hasValidMachineCredential(request: NextRequest): boolean {
+    const validSecrets = [
+        process.env.CRON_SECRET,
+        process.env.ADMIN_API_KEY,
+        process.env.TRADER_ACCESS_KEY,
+    ].filter((s): s is string => typeof s === 'string' && s.length > 0);
+
+    if (validSecrets.length === 0) return false;
+
+    const bearer = extractBearerToken(request.headers.get('authorization'));
+    const adminHeader = request.headers.get('x-admin-key')?.trim() || null;
+
+    return validSecrets.some(
+        (secret) => edgeSafeEqual(bearer, secret) || edgeSafeEqual(adminHeader, secret)
+    );
 }
 
 export async function middleware(request: NextRequest) {
-    const { pathname } = request.nextUrl;
-    const method = request.method.toUpperCase();
+    const { pathname, search } = request.nextUrl;
+    const isApi = pathname.startsWith('/api');
 
-    // Paths that don't require authentication
+    // Public infrastructure, static assets, auth endpoints, and cron endpoints
+    // (cron routes perform their own strict verifyCronAuth check internally)
     if (
-        pathname.startsWith('/api/auth') ||
-        pathname.startsWith('/api/live-price') ||
-        pathname.startsWith('/api/cron') ||
         pathname.startsWith('/_next') ||
-        (!pathname.startsWith('/api') && STATIC_ASSET_REGEX.test(pathname))
+        pathname === '/favicon.ico' ||
+        (!isApi && STATIC_ASSET_REGEX.test(pathname)) ||
+        pathname.startsWith('/api/auth') ||
+        pathname.startsWith('/api/cron')
     ) {
         return NextResponse.next();
     }
 
-    // Beta features ringfencing
-    const enableBetaFeatures = process.env.NEXT_PUBLIC_ENABLE_BETA_FEATURES === 'true';
-    if (!enableBetaFeatures && (pathname.startsWith('/performance') || pathname.startsWith('/daydream'))) {
-        return NextResponse.redirect(new URL('/', request.url));
-    }
-
-    const protectedApi = isProtectedApiRequest(pathname, method);
-    const session = request.cookies.get('session')?.value;
-    const hasKeyHeader = Boolean(
-        request.headers.get('x-admin-key') || request.headers.get('authorization')
-    );
-
     const secret = process.env.JWT_SECRET;
     if (!secret) {
-        if (protectedApi) {
+        if (isApi) {
             return NextResponse.json({ error: 'Server authentication not configured' }, { status: 500 });
         }
-        return NextResponse.next();
+        return new NextResponse('Server authentication not configured', { status: 500 });
     }
 
+    const session = request.cookies.get('session')?.value;
     let validSession = false;
     let invalidSessionCookie = false;
 
@@ -67,19 +70,51 @@ export async function middleware(request: NextRequest) {
         }
     }
 
-    if (protectedApi && !validSession && !hasKeyHeader) {
-        const res = NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    // Handle /login route
+    if (pathname === '/login' || pathname.startsWith('/login/')) {
+        if (validSession) {
+            const nextDest = sanitizeNextPath(request.nextUrl.searchParams.get('next'));
+            return NextResponse.redirect(new URL(nextDest, request.url));
+        }
+        const res = NextResponse.next();
         if (invalidSessionCookie) res.cookies.delete('session');
         return res;
     }
 
-    if (invalidSessionCookie) {
+    // Handle all protected API routes
+    if (isApi) {
+        const validMachineKey = hasValidMachineCredential(request);
+        if (!validSession && !validMachineKey) {
+            const res = NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+            if (invalidSessionCookie) res.cookies.delete('session');
+            return res;
+        }
         const res = NextResponse.next();
-        res.cookies.delete('session');
+        if (invalidSessionCookie) res.cookies.delete('session');
         return res;
     }
 
-    return NextResponse.next();
+    // Handle all page routes (redirect to /login if unauthenticated)
+    if (!validSession) {
+        const loginUrl = new URL('/login', request.url);
+        const target = `${pathname}${search}`;
+        if (pathname !== '/' || search) {
+            loginUrl.searchParams.set('next', target);
+        }
+        const res = NextResponse.redirect(loginUrl);
+        if (invalidSessionCookie) res.cookies.delete('session');
+        return res;
+    }
+
+    // Beta features ringfencing (authenticated users)
+    const enableBetaFeatures = process.env.NEXT_PUBLIC_ENABLE_BETA_FEATURES === 'true';
+    if (!enableBetaFeatures && (pathname.startsWith('/performance') || pathname.startsWith('/daydream'))) {
+        return NextResponse.redirect(new URL('/', request.url));
+    }
+
+    const res = NextResponse.next();
+    if (invalidSessionCookie) res.cookies.delete('session');
+    return res;
 }
 
 export const config = {
