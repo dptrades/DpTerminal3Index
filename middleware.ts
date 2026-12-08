@@ -7,7 +7,7 @@ const STATIC_ASSET_REGEX = /\.(?:ico|png|jpg|jpeg|svg|webp|gif|css|js|map|woff2?
 function isProtectedApiRequest(pathname: string, method: string): boolean {
     if (pathname.startsWith('/api/admin')) return true;
     if (pathname.startsWith('/api/auto-trade')) return true;
-    if (pathname.startsWith('/api/paper-trade')) return true;
+    if (pathname.startsWith('/api/paper-trade') && method !== 'GET') return true;
     if (pathname.startsWith('/api/backtest/run')) return true;
     if (pathname.startsWith('/api/exit-monitor') && method !== 'GET') return true;
     if (pathname.startsWith('/api/forward-test') && method !== 'GET') return true;

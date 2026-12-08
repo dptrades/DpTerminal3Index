@@ -1,368 +1,841 @@
 "use client";
 
-import { useState, useEffect, useCallback } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import Sidebar from '@/components/Sidebar';
 import {
-    Play, Loader2, TrendingUp, AlertTriangle, ArrowLeft,
-    ChevronDown, ChevronUp, RefreshCw, Trash2, Zap, DollarSign, Activity
+    Activity,
+    AlertTriangle,
+    ArrowLeft,
+    ChevronDown,
+    ChevronRight,
+    ChevronUp,
+    Clock,
+    Loader2,
+    Play,
+    RefreshCw,
+    Shield,
+    Trash2,
+    XCircle,
 } from 'lucide-react';
+import type { SatyExitReason, SatyTradeLifecycleEvent } from '@/lib/saty-indicators';
+import type {
+    SatyEvaluationLog,
+    SatyPaperState,
+    SatyPaperTrade,
+    SatyTradeSource,
+} from '@/lib/saty-paper-trader';
 
-function MetricCard({ label, value, sub, positive }: { label: string; value: string; sub?: string; positive?: boolean | null }) {
+type ActiveTab = 'open' | 'closed' | 'signals';
+type ClosedSort = 'date' | 'pnl';
+
+function formatSignedPct(val: number | null | undefined, digits = 2): string {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+    return `${val >= 0 ? '+' : ''}${val.toFixed(digits)}%`;
+}
+
+function formatPrice(val: number | null | undefined): string {
+    if (val === null || val === undefined || !Number.isFinite(val) || val <= 0) return '—';
+    return `$${val.toFixed(2)}`;
+}
+
+function formatTime(iso: string | null | undefined): string {
+    if (!iso) return 'Never';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        timeZone: 'America/New_York',
+    });
+}
+
+function MetricCard({
+    label,
+    value,
+    sub,
+    positive,
+}: {
+    label: string;
+    value: string;
+    sub?: string;
+    positive?: boolean | null;
+}) {
+    const color =
+        positive === true ? 'text-emerald-400' : positive === false ? 'text-rose-400' : 'text-white';
     return (
         <div className="bg-[#1a1a2e] border border-gray-800 rounded-lg p-4">
-            <div className="text-xs text-gray-400 uppercase tracking-wider mb-1">{label}</div>
-            <div className={`text-xl font-bold ${positive === true ? 'text-green-400' : positive === false ? 'text-red-400' : 'text-white'}`}>{value}</div>
+            <div className="text-[11px] text-gray-400 uppercase tracking-wider mb-1">{label}</div>
+            <div className={`text-xl font-bold font-mono ${color}`}>{value}</div>
             {sub && <div className="text-xs text-gray-500 mt-1">{sub}</div>}
         </div>
     );
 }
 
-export default function PaperTradePage() {
-    const [data, setData] = useState<any>(null);
-    const [loading, setLoading] = useState(true);
-    const [running, setRunning] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-    const [activeTab, setActiveTab] = useState('dashboard');
-    const [tradeSort, setTradeSort] = useState<'date' | 'pnl'>('date');
+function DirectionBadge({ direction }: { direction: 'CALL' | 'PUT' }) {
+    const cls =
+        direction === 'CALL'
+            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+            : 'bg-rose-500/15 text-rose-300 border-rose-500/30';
+    return (
+        <span className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold ${cls}`}>
+            {direction}
+        </span>
+    );
+}
 
-    const fetchData = useCallback(async () => {
-        try {
-            const res = await fetch('/api/paper-trade');
-            if (res.status === 401) {
-                setError('Sign in required to view/execute Alpaca paper trades.');
-                return;
-            }
-            const d = await res.json();
-            if (!res.ok || d.error) setError(d.error || `Request failed (${res.status})`);
-            else { setError(null); setData(d); }
-        } catch (err: any) { setError(err.message); }
-        finally { setLoading(false); }
-    }, []);
+function SourceBadge({ source }: { source: SatyTradeSource }) {
+    const cls =
+        source === 'both'
+            ? 'bg-purple-500/15 text-purple-300 border-purple-500/30'
+            : source === 'top_picks'
+              ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+              : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+    const label = source === 'both' ? 'Both' : source === 'top_picks' ? 'TP' : 'AH';
+    return (
+        <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${cls}`}>
+            {label}
+        </span>
+    );
+}
 
-    useEffect(() => { fetchData(); }, [fetchData]);
+function ExitReasonBadge({ reason }: { reason?: SatyExitReason }) {
+    const map: Record<SatyExitReason, { label: string; cls: string }> = {
+        target_full: {
+            label: 'Target Full',
+            cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+        },
+        ribbon_flip: {
+            label: 'Ribbon Flip',
+            cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+        },
+        breakeven_stop: {
+            label: 'Breakeven Stop',
+            cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+        },
+        stop_loss: {
+            label: 'Stop Loss',
+            cls: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+        },
+        expiry_exit: {
+            label: 'Expiry',
+            cls: 'bg-gray-700/40 text-gray-300 border-gray-600/40',
+        },
+        manual: {
+            label: 'Manual',
+            cls: 'bg-gray-700/40 text-gray-300 border-gray-600/40',
+        },
+    };
+    const meta = reason ? map[reason] : map.manual;
+    return (
+        <span className={`px-2 py-0.5 rounded border text-[10px] font-medium ${meta.cls}`}>
+            {meta.label}
+        </span>
+    );
+}
 
-    const runTrade = useCallback(async () => {
-        setRunning(true); setError(null);
-        try {
-            const res = await fetch('/api/paper-trade', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-            if (res.status === 401) {
-                setError('Sign in required to view/execute Alpaca paper trades.');
-                return;
-            }
-            const d = await res.json();
-            if (!res.ok || d.error) setError(d.error || `Request failed (${res.status})`);
-            else { setData((prev: any) => ({ ...prev, state: d.state })); fetchData(); }
-        } catch (err: any) { setError(err.message); }
-        finally { setRunning(false); }
-    }, [fetchData]);
+function GatePill({ label, pass }: { label: string; pass: boolean }) {
+    return (
+        <span
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${
+                pass
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+            }`}
+        >
+            {label} {pass ? '✓' : '✕'}
+        </span>
+    );
+}
 
-    const resetTrade = useCallback(async () => {
-        if (!confirm('Reset Alpaca paper trading? This clears local tracking only — Alpaca positions remain.')) return;
-        try {
-            const res = await fetch('/api/paper-trade', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"action":"reset"}' });
-            if (res.status === 401) {
-                setError('Sign in required to view/execute Alpaca paper trades.');
-                return;
-            }
-            const d = await res.json();
-            if (!res.ok || d.error) setError(d.error || `Reset failed (${res.status})`);
-            else { setData((prev: any) => ({ ...prev, state: d.state })); fetchData(); }
-        } catch (err: any) { setError(err.message); }
-    }, [fetchData]);
+function LifecycleTimeline({ events }: { events: SatyTradeLifecycleEvent[] }) {
+    if (!events || events.length === 0) {
+        return <div className="text-xs text-gray-500">No lifecycle events recorded.</div>;
+    }
+    return (
+        <div className="space-y-1.5 pt-2 border-t border-gray-800/80">
+            <div className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider">
+                Lifecycle Journey ({events.length})
+            </div>
+            {events.map((ev, idx) => {
+                const badgeCls =
+                    ev.type === 'ENTRY'
+                        ? 'text-cyan-300'
+                        : ev.type === 'TARGET_MID' || ev.type === 'BREAKEVEN_SHIFT'
+                          ? 'text-amber-300'
+                          : ev.type === 'EXIT'
+                            ? 'text-emerald-300'
+                            : 'text-gray-300';
+                return (
+                    <div
+                        key={idx}
+                        className="flex flex-wrap items-center justify-between gap-2 text-xs bg-[#0d0d1a]/70 border border-gray-800/60 rounded px-2.5 py-1.5"
+                    >
+                        <div className="flex items-center gap-2">
+                            <span className={`font-mono text-[10px] font-bold ${badgeCls}`}>
+                                [{ev.type}]
+                            </span>
+                            <span className="text-gray-200">{ev.message}</span>
+                        </div>
+                        <span className="text-[11px] font-mono text-gray-500">
+                            {formatTime(ev.timestamp)}
+                        </span>
+                    </div>
+                );
+            })}
+        </div>
+    );
+}
 
-    if (loading) return <div className="min-h-screen bg-[#0d0d1a] flex items-center justify-center"><Loader2 size={32} className="text-green-400 animate-spin" /></div>;
-
-    const s = data?.state;
-    const alpaca = data?.alpaca;
-    const acct = alpaca?.account;
-    const positions = alpaca?.positions || [];
-    const orders = alpaca?.orders || [];
-    const returnPct = s && s.account.initialBalance > 0 ? ((s.account.equity - s.account.initialBalance) / s.account.initialBalance) * 100 : 0;
-    const winners = s?.trades.filter((t: any) => t.pnl > 0) || [];
-    const losers = s?.trades.filter((t: any) => t.pnl <= 0) || [];
-    const winRate = s?.trades.length ? (winners.length / s.trades.length) * 100 : 0;
-    const totalSlippage = s?.trades.reduce((sum: number, t: any) => sum + (t.slippage || 0), 0) || 0;
-    const sortedTrades = s?.trades ? [...s.trades].sort((a: any, b: any) => tradeSort === 'pnl' ? b.pnl - a.pnl : new Date(b.exitDate).getTime() - new Date(a.exitDate).getTime()) : [];
+function AtrProgressTrack({ trade }: { trade: SatyPaperTrade }) {
+    const isCall = trade.direction === 'CALL';
+    const span = isCall
+        ? trade.fullTarget - trade.stopLoss
+        : trade.stopLoss - trade.fullTarget;
+    const rawPct =
+        span > 0
+            ? isCall
+                ? ((trade.currentUnderlyingPrice - trade.stopLoss) / span) * 100
+                : ((trade.stopLoss - trade.currentUnderlyingPrice) / span) * 100
+            : 50;
+    const clampedPct = Math.max(0, Math.min(100, rawPct));
 
     return (
-        <div className="min-h-screen bg-[#0d0d1a] text-white">
-            <div className="border-b border-gray-800 bg-[#111128]">
-                <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
-                    <div className="flex items-center gap-4">
-                        <Link href="/" className="text-gray-500 hover:text-white transition"><ArrowLeft size={20} /></Link>
-                        <div>
-                            <h1 className="text-xl font-bold flex items-center gap-2">
-                                <DollarSign size={22} className="text-green-400" />
-                                Alpaca Paper Trading — Live Orders
-                            </h1>
-                            <p className="text-xs text-gray-400 mt-0.5">Real paper orders on Alpaca | Scale-out + trailing stop | Dynamic stock selection</p>
+        <div className="bg-[#0d0d1a] border border-gray-800/80 rounded-lg p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-rose-400 font-mono">
+                    Stop: {formatPrice(trade.stopLoss)}
+                    {trade.breakevenActive ? ' (BE)' : ''}
+                </span>
+                <span className="text-gray-400 font-mono">
+                    Entry: {formatPrice(trade.entryUnderlyingPrice)}
+                </span>
+                <span className="text-amber-300 font-mono">
+                    ±0.618 Mid: {formatPrice(trade.midTarget)}
+                </span>
+                <span className="text-emerald-400 font-mono">
+                    ±1.000 Full: {formatPrice(trade.fullTarget)}
+                </span>
+            </div>
+            <div className="w-full h-2 bg-gray-800 rounded-full overflow-hidden">
+                <div
+                    className={`h-full transition-all ${
+                        trade.reachedMidTarget ? 'bg-emerald-500' : 'bg-cyan-500'
+                    }`}
+                    style={{ width: `${clampedPct}%` }}
+                />
+            </div>
+        </div>
+    );
+}
+
+export default function PaperTradePage() {
+    const [sidebarOpen, setSidebarOpen] = useState(false);
+    const [state, setState] = useState<SatyPaperState | null>(null);
+    const [loading, setLoading] = useState(true);
+    const [busyAction, setBusyAction] = useState<string | null>(null);
+    const [statusMessage, setStatusMessage] = useState<string | null>(null);
+    const [error, setError] = useState<string | null>(null);
+    const [activeTab, setActiveTab] = useState<ActiveTab>('open');
+    const [closedSort, setClosedSort] = useState<ClosedSort>('date');
+    const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
+    const toggleExpand = (id: string) => {
+        setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+    };
+
+    const fetchState = useCallback(async () => {
+        try {
+            const res = await fetch('/api/paper-trade');
+            const d = await res.json();
+            if (!res.ok || d.error) {
+                setError(d.error || `Request failed (${res.status})`);
+            } else {
+                setError(null);
+                setState(d as SatyPaperState);
+            }
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to load paper trade ledger');
+        } finally {
+            setLoading(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        fetchState();
+    }, [fetchState]);
+
+    const runAction = useCallback(
+        async (
+            action: 'sync' | 'monitor' | 'reset' | 'close',
+            extra?: { tradeId?: string }
+        ) => {
+            if (action === 'reset') {
+                if (!confirm('Reset the Saty 10m paper trade ledger? This clears open/closed trades and logs.')) {
+                    return;
+                }
+            }
+
+            setBusyAction(extra?.tradeId ? `close:${extra.tradeId}` : action);
+            setError(null);
+            setStatusMessage(null);
+
+            try {
+                const res = await fetch('/api/paper-trade', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action, ...(extra || {}) }),
+                });
+                if (res.status === 401) {
+                    setError('Sign in or provide admin/cron credentials to modify Saty paper trades.');
+                    return;
+                }
+                const d = await res.json();
+                if (!res.ok || d.error) {
+                    setError(d.error || `Action failed (${res.status})`);
+                    return;
+                }
+                if (d.state) {
+                    setState(d.state as SatyPaperState);
+                } else {
+                    await fetchState();
+                }
+
+                if (action === 'sync' && d.summary) {
+                    setStatusMessage(d.summary);
+                } else if (action === 'monitor') {
+                    setStatusMessage(
+                        `Monitor updated ${d.updatedCount ?? 0} trade(s), closed ${d.closedCount ?? 0} trade(s).`
+                    );
+                } else if (action === 'reset') {
+                    setStatusMessage('Saty 10m ledger reset.');
+                } else if (action === 'close') {
+                    setStatusMessage(`Manually closed ${d.closedTrade?.symbol ?? 'trade'}.`);
+                }
+            } catch (err) {
+                setError(err instanceof Error ? err.message : 'Action failed');
+            } finally {
+                setBusyAction(null);
+            }
+        },
+        [fetchState]
+    );
+
+    if (loading) {
+        return (
+            <div className="min-h-screen bg-[#0d0d1a] flex items-center justify-center">
+                <Loader2 size={32} className="text-emerald-400 animate-spin" />
+            </div>
+        );
+    }
+
+    const stats = state?.stats;
+    const openTrades = state?.openTrades ?? [];
+    const closedTrades = state?.closedTrades ?? [];
+    const evaluationLog: SatyEvaluationLog[] = state?.evaluationLog ?? [];
+
+    const sortedClosedTrades = [...closedTrades].sort((a, b) => {
+        if (closedSort === 'pnl') {
+            const aRet = a.optionPnlPct ?? a.underlyingPnlPct;
+            const bRet = b.optionPnlPct ?? b.underlyingPnlPct;
+            return bRet - aRet;
+        }
+        return new Date(b.exitTime || b.entryTime).getTime() - new Date(a.exitTime || a.entryTime).getTime();
+    });
+
+    return (
+        <div className="min-h-screen bg-[#0d0d1a] text-white flex">
+            <Sidebar isOpen={sidebarOpen} setIsOpen={setSidebarOpen} currentPage="paper-trade" />
+
+            {!sidebarOpen && (
+                <button
+                    onClick={() => setSidebarOpen(true)}
+                    className="fixed top-4 left-4 z-40 p-2 bg-[#111128] border border-gray-800 rounded-lg text-gray-300 hover:text-white hover:border-gray-600 transition"
+                    title="Open Navigation"
+                >
+                    <ChevronRight size={18} />
+                </button>
+            )}
+
+            <div className="flex-1 min-w-0">
+                {/* Header */}
+                <div className="border-b border-gray-800 bg-[#111128]">
+                    <div className="max-w-7xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+                        <div className="flex items-center gap-4 pl-8 md:pl-0">
+                            <Link href="/" className="text-gray-400 hover:text-white transition">
+                                <ArrowLeft size={20} />
+                            </Link>
+                            <div>
+                                <h1 className="text-xl font-bold flex items-center gap-2">
+                                    <Activity size={22} className="text-emerald-400" />
+                                    Saty 10m Paper Trade Ledger
+                                </h1>
+                                <p className="text-xs text-gray-400 mt-0.5">
+                                    Top Picks &amp; Alpha Hunter CALL/PUT • 10m Pivot Ribbon Pro + Phase Oscillator + Daily ATR Levels
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                onClick={fetchState}
+                                disabled={busyAction !== null}
+                                className="p-2 text-gray-400 hover:text-white bg-[#1a1a2e] border border-gray-800 rounded-lg transition"
+                                title="Refresh"
+                            >
+                                <RefreshCw size={16} />
+                            </button>
+                            <button
+                                onClick={() => runAction('reset')}
+                                disabled={busyAction !== null}
+                                className="p-2 text-gray-400 hover:text-rose-400 bg-[#1a1a2e] border border-gray-800 rounded-lg transition"
+                                title="Reset Ledger"
+                            >
+                                <Trash2 size={16} />
+                            </button>
+                            <button
+                                onClick={() => runAction('monitor')}
+                                disabled={busyAction !== null}
+                                className="flex items-center gap-2 px-4 py-2 bg-[#1a1a2e] hover:bg-gray-800 border border-gray-700 disabled:opacity-50 rounded-lg font-medium transition text-sm"
+                            >
+                                {busyAction === 'monitor' ? (
+                                    <Loader2 size={15} className="animate-spin" />
+                                ) : (
+                                    <Shield size={15} className="text-amber-400" />
+                                )}
+                                Monitor Exits
+                            </button>
+                            <button
+                                onClick={() => runAction('sync')}
+                                disabled={busyAction !== null}
+                                className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded-lg font-medium transition text-sm"
+                            >
+                                {busyAction === 'sync' ? (
+                                    <Loader2 size={15} className="animate-spin" />
+                                ) : (
+                                    <Play size={15} />
+                                )}
+                                {busyAction === 'sync' ? 'Syncing...' : 'Sync & Scan Now'}
+                            </button>
                         </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                        <button onClick={fetchData} className="p-2 text-gray-500 hover:text-white transition" title="Refresh"><RefreshCw size={16} /></button>
-                        <button onClick={resetTrade} className="p-2 text-gray-500 hover:text-red-400 transition" title="Reset tracking"><Trash2 size={16} /></button>
-                        <button onClick={runTrade} disabled={running}
-                            className="flex items-center gap-2 px-5 py-2.5 bg-green-600 hover:bg-green-500 disabled:bg-gray-700 disabled:text-gray-500 rounded-lg font-medium transition text-sm">
-                            {running ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}
-                            {running ? 'Executing...' : 'Run & Execute'}
+                </div>
+
+                {/* Timestamps strip */}
+                <div className="border-b border-gray-800/60 bg-[#0f0f24]">
+                    <div className="max-w-7xl mx-auto px-6 py-2 flex flex-wrap items-center gap-6 text-xs text-gray-400">
+                        <span className="flex items-center gap-1.5">
+                            <Clock size={12} className="text-emerald-400" />
+                            Last Scan/Sync: <strong className="text-gray-200">{formatTime(state?.lastSyncAt)}</strong>
+                        </span>
+                        <span className="flex items-center gap-1.5">
+                            <Clock size={12} className="text-cyan-400" />
+                            Last Exit Monitor: <strong className="text-gray-200">{formatTime(state?.lastMonitorAt)}</strong>
+                        </span>
+                        <span>Rule: 10m Pivot Ribbon (8/13/21/48) + Phase (0..±61.8) + Daily ATR (±0.236..±1.0)</span>
+                    </div>
+                </div>
+
+                {/* Main Content */}
+                <div className="max-w-7xl mx-auto px-6 py-6 space-y-6">
+                    {error && (
+                        <div className="bg-rose-900/25 border border-rose-700/60 rounded-lg p-3.5 flex items-center gap-3 text-sm text-rose-200">
+                            <AlertTriangle size={18} className="text-rose-400 shrink-0" />
+                            <span>{error}</span>
+                        </div>
+                    )}
+
+                    {statusMessage && (
+                        <div className="bg-emerald-900/20 border border-emerald-700/50 rounded-lg p-3.5 text-sm text-emerald-200">
+                            {statusMessage}
+                        </div>
+                    )}
+
+                    {/* KPI Strip */}
+                    {stats && (
+                        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+                            <MetricCard label="Open Trades" value={`${stats.openCount}`} sub="Tracked to full exit" />
+                            <MetricCard
+                                label="Closed Trades"
+                                value={`${stats.closedCount}`}
+                                sub={`${stats.wins}W / ${stats.losses}L`}
+                            />
+                            <MetricCard
+                                label="Win Rate"
+                                value={stats.closedCount > 0 ? `${stats.winRatePct.toFixed(1)}%` : '—'}
+                                positive={
+                                    stats.closedCount > 0
+                                        ? stats.winRatePct >= 50
+                                            ? true
+                                            : stats.winRatePct < 40
+                                              ? false
+                                              : null
+                                        : null
+                                }
+                            />
+                            <MetricCard
+                                label="Avg Option Return"
+                                value={stats.closedCount > 0 ? formatSignedPct(stats.avgOptionReturnPct) : '—'}
+                                positive={stats.closedCount > 0 ? stats.avgOptionReturnPct >= 0 : null}
+                            />
+                            <MetricCard
+                                label="Avg Stock Move"
+                                value={stats.closedCount > 0 ? formatSignedPct(stats.avgUnderlyingReturnPct) : '—'}
+                                positive={stats.closedCount > 0 ? stats.avgUnderlyingReturnPct >= 0 : null}
+                            />
+                            <MetricCard
+                                label="CALL / PUT"
+                                value={`${stats.callStats.wins}/${stats.callStats.count} · ${stats.putStats.wins}/${stats.putStats.count}`}
+                                sub={`CALL ${formatSignedPct(stats.callStats.avgOptionReturnPct, 1)} | PUT ${formatSignedPct(stats.putStats.avgOptionReturnPct, 1)}`}
+                            />
+                        </div>
+                    )}
+
+                    {/* Tabs */}
+                    <div className="flex flex-wrap gap-2">
+                        <button
+                            onClick={() => setActiveTab('open')}
+                            className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
+                                activeTab === 'open'
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-[#1a1a2e] text-gray-400 hover:text-white border border-gray-800'
+                            }`}
+                        >
+                            Open Trades ({openTrades.length})
+                        </button>
+                        <button
+                            onClick={() => setActiveTab('closed')}
+                            className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
+                                activeTab === 'closed'
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-[#1a1a2e] text-gray-400 hover:text-white border border-gray-800'
+                            }`}
+                        >
+                            Closed Trades ({closedTrades.length})
+                        </button>
+                        <button
+                            onClick={() => setActiveTab('signals')}
+                            className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
+                                activeTab === 'signals'
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-[#1a1a2e] text-gray-400 hover:text-white border border-gray-800'
+                            }`}
+                        >
+                            Saty 10m Signal Log ({evaluationLog.length})
                         </button>
                     </div>
-                </div>
-            </div>
 
-            {/* Status bar */}
-            {acct && (
-                <div className="border-b border-gray-800/50 bg-[#0f0f24]">
-                    <div className="max-w-7xl mx-auto px-6 py-2 flex items-center gap-6 text-xs">
-                        <span className="text-green-400 font-medium">ALPACA CONNECTED</span>
-                        <span className="text-gray-500">Account: {acct.account_number}</span>
-                        <span className="text-gray-500">Buying Power: ${parseFloat(acct.buying_power).toFixed(2)}</span>
-                        <span className="text-gray-500">Day Trades: {acct.daytrade_count}</span>
-                        {s && <span className="text-gray-500">Day {s.totalRuns} | Last: {s.lastRunDate || 'Never'}</span>}
-                    </div>
-                </div>
-            )}
-            {!acct && (
-                <div className="border-b border-gray-800/50 bg-red-900/20">
-                    <div className="max-w-7xl mx-auto px-6 py-2 text-xs text-red-400">ALPACA NOT CONNECTED — Check ALPACA_API_KEY and ALPACA_API_SECRET in .env.local</div>
-                </div>
-            )}
+                    {/* OPEN TRADES TAB */}
+                    {activeTab === 'open' && (
+                        <div className="space-y-4">
+                            {openTrades.length === 0 ? (
+                                <div className="bg-[#111128] border border-gray-800 rounded-lg p-12 text-center space-y-2">
+                                    <div className="text-gray-300 font-medium">No open Saty 10m trades right now</div>
+                                    <div className="text-xs text-gray-500">
+                                        Click <strong>Sync &amp; Scan Now</strong> to evaluate Top Picks &amp; Alpha Hunter CALL/PUT suggestions against the 10m Pivot Ribbon, Phase Oscillator, and ATR Levels.
+                                    </div>
+                                </div>
+                            ) : (
+                                openTrades.map((t) => {
+                                    const expanded = Boolean(expandedIds[t.id]);
+                                    const saty = t.latestSaty || t.entrySaty;
+                                    return (
+                                        <div
+                                            key={t.id}
+                                            className="bg-[#111128] border border-gray-800 rounded-xl p-5 space-y-4"
+                                        >
+                                            <div className="flex flex-wrap items-start justify-between gap-4">
+                                                <div className="space-y-1">
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <span className="text-lg font-bold text-white">{t.symbol}</span>
+                                                        <DirectionBadge direction={t.direction} />
+                                                        <SourceBadge source={t.source} />
+                                                        <span className="text-xs font-mono text-gray-300 bg-[#1a1a2e] border border-gray-700 rounded px-2 py-0.5">
+                                                            ${t.strike} · Exp {t.expiry}
+                                                        </span>
+                                                        {t.breakevenActive && (
+                                                            <span className="px-2 py-0.5 rounded border text-[10px] font-semibold bg-amber-500/15 text-amber-300 border-amber-500/30">
+                                                                BE Active
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                    <div className="text-xs text-gray-400">
+                                                        Entered {formatTime(t.entryTime)} · Score {t.convictionScore} · Contract {t.contractSymbol || 'N/A'}
+                                                    </div>
+                                                </div>
 
-            <div className="max-w-7xl mx-auto px-6">
-                <div className="flex gap-2 pt-4">
-                    {['dashboard', 'alpaca_live', 'trades', 'signals'].map(tab => (
-                        <button key={tab} onClick={() => setActiveTab(tab)}
-                            className={`px-5 py-2 rounded-lg text-sm font-medium transition ${activeTab === tab ? 'bg-green-600 text-white' : 'bg-[#1a1a2e] text-gray-400 hover:text-white border border-gray-800'}`}>
-                            {tab === 'alpaca_live' ? 'Alpaca Live' : tab.charAt(0).toUpperCase() + tab.slice(1)}
-                        </button>
-                    ))}
-                </div>
-            </div>
+                                                <div className="flex items-center gap-3">
+                                                    <div className="text-right">
+                                                        <div className="text-[11px] text-gray-400">Option Mark</div>
+                                                        <div className="text-sm font-mono text-white">
+                                                            {formatPrice(t.entryOptionPrice)} → {formatPrice(t.currentOptionPrice)}{' '}
+                                                            <span
+                                                                className={
+                                                                    (t.optionPnlPct ?? 0) >= 0
+                                                                        ? 'text-emerald-400 font-bold'
+                                                                        : 'text-rose-400 font-bold'
+                                                                }
+                                                            >
+                                                                ({formatSignedPct(t.optionPnlPct, 1)})
+                                                            </span>
+                                                        </div>
+                                                        <div className="text-xs font-mono text-gray-400">
+                                                            Stock: {formatPrice(t.entryUnderlyingPrice)} → {formatPrice(t.currentUnderlyingPrice)}{' '}
+                                                            <span
+                                                                className={
+                                                                    t.underlyingPnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                                                }
+                                                            >
+                                                                ({formatSignedPct(t.underlyingPnlPct)})
+                                                            </span>
+                                                        </div>
+                                                    </div>
 
-            <div className="max-w-7xl mx-auto px-6 py-6 space-y-6">
-                {error && <div className="bg-red-900/30 border border-red-800 rounded-lg p-4 flex items-center gap-3"><AlertTriangle size={18} className="text-red-400" /><span className="text-red-300 text-sm">{error}</span></div>}
+                                                    <button
+                                                        onClick={() => runAction('close', { tradeId: t.id })}
+                                                        disabled={busyAction !== null}
+                                                        className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-900/30 hover:bg-rose-800/40 border border-rose-700/50 text-rose-200 text-xs font-medium transition"
+                                                        title="Close trade manually"
+                                                    >
+                                                        {busyAction === `close:${t.id}` ? (
+                                                            <Loader2 size={13} className="animate-spin" />
+                                                        ) : (
+                                                            <XCircle size={13} />
+                                                        )}
+                                                        Close
+                                                    </button>
+                                                </div>
+                                            </div>
 
-                {/* DASHBOARD */}
-                {activeTab === 'dashboard' && s && (<>
-                    <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3">
-                        <MetricCard label="Alpaca Equity" value={`$${s.account.equity.toFixed(0)}`} sub={`${returnPct >= 0 ? '+' : ''}${returnPct.toFixed(2)}%`} positive={returnPct > 0} />
-                        <MetricCard label="Cash" value={`$${s.account.cash.toFixed(0)}`} />
-                        <MetricCard label="Positions" value={`${s.positions.length} / 6`} />
-                        <MetricCard label="Trades" value={`${s.trades.length}`} sub={`${winners.length}W / ${losers.length}L`} />
-                        <MetricCard label="Win Rate" value={s.trades.length > 0 ? `${winRate.toFixed(0)}%` : '—'} positive={winRate > 50 ? true : winRate < 40 ? false : null} />
-                        <MetricCard label="Total Slippage" value={`$${totalSlippage.toFixed(2)}`} sub={s.trades.length > 0 ? `$${(totalSlippage / s.trades.length).toFixed(3)}/trade` : ''} />
-                    </div>
+                                            <AtrProgressTrack trade={t} />
 
-                    {/* Tracked Positions */}
-                    {s.positions.length > 0 && (
-                        <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
-                            <h3 className="text-sm font-medium text-gray-400 mb-3">Tracked Positions ({s.positions.length})</h3>
-                            <div className="overflow-x-auto">
-                            <table className="w-full text-xs">
-                                <thead><tr className="text-gray-500 border-b border-gray-800">
-                                    <th className="text-left py-2 px-2">Symbol</th><th className="text-left py-2 px-2">Source</th>
-                                    <th className="text-right py-2 px-2">Qty</th><th className="text-right py-2 px-2">Entry</th>
-                                    <th className="text-right py-2 px-2">Stop</th><th className="text-right py-2 px-2">Scale</th>
-                                    <th className="text-right py-2 px-2">Score</th><th className="text-left py-2 px-2">Date</th>
-                                </tr></thead>
-                                <tbody>
-                                    {s.positions.map((p: any, i: number) => {
-                                        const daysHeld = Math.round((Date.now() - new Date(p.entryDate).getTime()) / (1000 * 3600 * 24));
-                                        const scale1 = p.entryPrice + p.atr;
-                                        const scale2 = p.entryPrice + p.atr * 2;
-                                        return (
-                                            <tr key={i} className="border-b border-gray-800/30">
-                                                <td className="py-2 px-2 font-medium text-white">{p.symbol}</td>
-                                                <td className="py-2 px-2"><span className={`px-1.5 py-0.5 rounded text-[10px] ${p.source === 'both' ? 'bg-purple-900/30 text-purple-400' : p.source === 'top_picks' ? 'bg-cyan-900/30 text-cyan-400' : 'bg-amber-900/30 text-amber-400'}`}>{p.source === 'both' ? 'Both' : p.source === 'top_picks' ? 'TP' : 'AH'}</span></td>
-                                                <td className="py-2 px-2 text-right text-gray-300">{p.qty}/{p.originalQty}</td>
-                                                <td className="py-2 px-2 text-right font-mono text-gray-300">${p.entryPrice.toFixed(2)}</td>
-                                                <td className="py-2 px-2 text-right font-mono text-red-400">${p.stopLoss.toFixed(2)}</td>
-                                                <td className="py-2 px-2 text-right">
-                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] ${p.scaleLevel === 0 ? 'bg-gray-800 text-gray-400' : p.scaleLevel === 1 ? 'bg-cyan-900/30 text-cyan-400' : 'bg-green-900/30 text-green-400'}`}>
-                                                        {p.scaleLevel === 0 ? `S1:$${scale1.toFixed(0)}` : p.scaleLevel === 1 ? `S2:$${scale2.toFixed(0)}` : 'Trailing'}
+                                            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-gray-300">
+                                                <div className="flex flex-wrap items-center gap-4 font-mono">
+                                                    <span>
+                                                        10m Ribbon: EMA8 <strong className="text-white">{saty.ema8.toFixed(2)}</strong> / EMA21{' '}
+                                                        <strong className="text-white">{saty.ema21.toFixed(2)}</strong> / EMA48{' '}
+                                                        <strong className="text-white">{saty.ema48.toFixed(2)}</strong>
                                                     </span>
-                                                </td>
-                                                <td className="py-2 px-2 text-right text-cyan-400">{p.entryScore}</td>
-                                                <td className="py-2 px-2 text-gray-500">{p.entryDate} ({daysHeld}d)</td>
-                                            </tr>
+                                                    <span>
+                                                        Phase: <strong className="text-cyan-300">{saty.phaseValue.toFixed(1)}</strong> ({saty.phaseZone})
+                                                    </span>
+                                                    <span>
+                                                        ATR Pos: <strong className="text-amber-300">{saty.atrPosition >= 0 ? '+' : ''}{saty.atrPosition.toFixed(2)}x</strong>
+                                                    </span>
+                                                </div>
+
+                                                <button
+                                                    onClick={() => toggleExpand(t.id)}
+                                                    className="flex items-center gap-1 text-xs text-cyan-400 hover:text-cyan-300 transition"
+                                                >
+                                                    {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                                    {expanded ? 'Hide Lifecycle' : `Lifecycle (${t.lifecycleEvents.length})`}
+                                                </button>
+                                            </div>
+
+                                            {expanded && <LifecycleTimeline events={t.lifecycleEvents} />}
+                                        </div>
+                                    );
+                                })
+                            )}
+                        </div>
+                    )}
+
+                    {/* CLOSED TRADES TAB */}
+                    {activeTab === 'closed' && (
+                        <div className="space-y-4">
+                            <div className="flex items-center justify-between">
+                                <span className="text-sm text-gray-400">
+                                    {closedTrades.length} completed trade(s)
+                                </span>
+                                <div className="flex gap-2">
+                                    <button
+                                        onClick={() => setClosedSort('date')}
+                                        className={`px-3 py-1 rounded text-xs font-medium ${
+                                            closedSort === 'date'
+                                                ? 'bg-emerald-600 text-white'
+                                                : 'bg-[#1a1a2e] text-gray-400 border border-gray-800'
+                                        }`}
+                                    >
+                                        By Exit Date
+                                    </button>
+                                    <button
+                                        onClick={() => setClosedSort('pnl')}
+                                        className={`px-3 py-1 rounded text-xs font-medium ${
+                                            closedSort === 'pnl'
+                                                ? 'bg-emerald-600 text-white'
+                                                : 'bg-[#1a1a2e] text-gray-400 border border-gray-800'
+                                        }`}
+                                    >
+                                        By Return %
+                                    </button>
+                                </div>
+                            </div>
+
+                            {sortedClosedTrades.length === 0 ? (
+                                <div className="bg-[#111128] border border-gray-800 rounded-lg p-12 text-center text-gray-500 text-sm">
+                                    No closed Saty 10m trades yet. Open trades will move here automatically on stop loss, ribbon flip, or profit target exit.
+                                </div>
+                            ) : (
+                                <div className="space-y-3">
+                                    {sortedClosedTrades.map((t) => {
+                                        const expanded = Boolean(expandedIds[t.id]);
+                                        return (
+                                            <div
+                                                key={t.id}
+                                                className="bg-[#111128] border border-gray-800 rounded-xl p-4 space-y-3"
+                                            >
+                                                <div className="flex flex-wrap items-center justify-between gap-3">
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <span className="font-bold text-white">{t.symbol}</span>
+                                                        <DirectionBadge direction={t.direction} />
+                                                        <SourceBadge source={t.source} />
+                                                        <ExitReasonBadge reason={t.exitReason} />
+                                                        <span className="text-xs font-mono text-gray-400">
+                                                            ${t.strike} · {t.expiry}
+                                                        </span>
+                                                    </div>
+
+                                                    <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
+                                                        <span className="text-gray-300">
+                                                            Stock: {formatPrice(t.entryUnderlyingPrice)} → {formatPrice(t.exitUnderlyingPrice)}{' '}
+                                                            <strong
+                                                                className={
+                                                                    t.underlyingPnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                                                }
+                                                            >
+                                                                ({formatSignedPct(t.underlyingPnlPct)})
+                                                            </strong>
+                                                        </span>
+                                                        <span className="text-gray-300">
+                                                            Option: {formatPrice(t.entryOptionPrice)} → {formatPrice(t.exitOptionPrice)}{' '}
+                                                            <strong
+                                                                className={
+                                                                    (t.optionPnlPct ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                                                }
+                                                            >
+                                                                ({formatSignedPct(t.optionPnlPct, 1)})
+                                                            </strong>
+                                                        </span>
+                                                        <button
+                                                            onClick={() => toggleExpand(t.id)}
+                                                            className="flex items-center gap-1 text-cyan-400 hover:text-cyan-300 font-sans"
+                                                        >
+                                                            {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                                            Journey
+                                                        </button>
+                                                    </div>
+                                                </div>
+
+                                                <div className="text-[11px] text-gray-500">
+                                                    Entered {formatTime(t.entryTime)} → Exited {formatTime(t.exitTime)}
+                                                </div>
+
+                                                {expanded && <LifecycleTimeline events={t.lifecycleEvents} />}
+                                            </div>
                                         );
                                     })}
-                                </tbody>
-                            </table>
-                            </div>
+                                </div>
+                            )}
                         </div>
                     )}
 
-                    {/* Equity curve */}
-                    {s.dailyLog.length > 1 && (() => {
-                        const equities = s.dailyLog.map((x: any) => x.equity);
-                        const min = Math.min(...equities);
-                        const max = Math.max(...equities);
-                        const range = max - min || 1;
-                        return (
-                        <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
-                            <h3 className="text-sm font-medium text-gray-400 mb-3 flex items-center gap-2"><TrendingUp size={16} className="text-green-400" /> Equity Curve (Alpaca)</h3>
-                            <div className="flex items-end gap-1 h-32">
-                                {s.dailyLog.map((d: any, i: number) => {
-                                    const h = Math.min(100, Math.max(5, ((d.equity - min) / range) * 90 + 10));
-                                    const color = d.equity >= s.account.initialBalance ? '#22c55e' : '#ef4444';
-                                    return <div key={i} className="flex-1 rounded-t" style={{ height: `${h}%`, backgroundColor: color, opacity: 0.7 }} title={`${d.date}: $${d.equity.toFixed(0)}`} />;
-                                })}
+                    {/* SATY 10M SIGNAL LOG TAB */}
+                    {activeTab === 'signals' && (
+                        <div className="bg-[#111128] border border-gray-800 rounded-xl p-5">
+                            <div className="text-sm text-gray-400 mb-3">
+                                Recent Top Picks &amp; Alpha Hunter CALL/PUT evaluations ({evaluationLog.length})
                             </div>
-                            <div className="flex justify-between text-[10px] text-gray-600 mt-1">
-                                <span>{s.dailyLog[0]?.date}</span>
-                                <span>{s.dailyLog[s.dailyLog.length - 1]?.date}</span>
-                            </div>
-                        </div>
-                        );
-                    })()}
-                </>)}
-
-                {/* ALPACA LIVE */}
-                {activeTab === 'alpaca_live' && (<>
-                    {acct && (
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                            <MetricCard label="Portfolio Value" value={`$${parseFloat(acct.portfolio_value).toFixed(2)}`} />
-                            <MetricCard label="Equity" value={`$${parseFloat(acct.equity).toFixed(2)}`} />
-                            <MetricCard label="Cash" value={`$${parseFloat(acct.cash).toFixed(2)}`} />
-                            <MetricCard label="Buying Power" value={`$${parseFloat(acct.buying_power).toFixed(2)}`} />
+                            {evaluationLog.length === 0 ? (
+                                <div className="text-center text-gray-500 py-10 text-sm">
+                                    No evaluations logged yet. Run <strong>Sync &amp; Scan Now</strong> to inspect Saty 10m confluence results.
+                                </div>
+                            ) : (
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-xs">
+                                        <thead>
+                                            <tr className="text-gray-500 border-b border-gray-800">
+                                                <th className="text-left py-2 px-2">Time</th>
+                                                <th className="text-left py-2 px-2">Symbol</th>
+                                                <th className="text-left py-2 px-2">Type</th>
+                                                <th className="text-left py-2 px-2">Source</th>
+                                                <th className="text-left py-2 px-2">Status</th>
+                                                <th className="text-left py-2 px-2">Saty 10m Gates</th>
+                                                <th className="text-right py-2 px-2">Price / Opt</th>
+                                                <th className="text-right py-2 px-2">Metrics</th>
+                                                <th className="text-left py-2 px-2">Notes</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {evaluationLog.map((sig, i) => {
+                                                const statusCls =
+                                                    sig.status === 'ENTERED'
+                                                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                                        : sig.status === 'ALREADY_OPEN'
+                                                          ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                                                          : 'bg-gray-800 text-gray-400 border-gray-700';
+                                                return (
+                                                    <tr key={i} className="border-b border-gray-800/40 align-top">
+                                                        <td className="py-2 px-2 text-gray-500 whitespace-nowrap font-mono">
+                                                            {formatTime(sig.timestamp)}
+                                                        </td>
+                                                        <td className="py-2 px-2 font-bold text-white">{sig.symbol}</td>
+                                                        <td className="py-2 px-2">
+                                                            <DirectionBadge direction={sig.direction} />
+                                                        </td>
+                                                        <td className="py-2 px-2">
+                                                            <SourceBadge source={sig.source} />
+                                                        </td>
+                                                        <td className="py-2 px-2">
+                                                            <span
+                                                                className={`px-2 py-0.5 rounded border text-[10px] font-mono ${statusCls}`}
+                                                            >
+                                                                {sig.status}
+                                                            </span>
+                                                        </td>
+                                                        <td className="py-2 px-2">
+                                                            <div className="flex flex-wrap gap-1">
+                                                                <GatePill label="Ribbon" pass={sig.ribbonPass} />
+                                                                <GatePill label="Phase" pass={sig.phasePass} />
+                                                                <GatePill label="ATR" pass={sig.atrPass} />
+                                                            </div>
+                                                        </td>
+                                                        <td className="py-2 px-2 text-right font-mono text-gray-200 whitespace-nowrap">
+                                                            <div>{formatPrice(sig.underlyingPrice)}</div>
+                                                            <div className="text-[11px] text-gray-500">
+                                                                Opt: {formatPrice(sig.optionPrice)}
+                                                            </div>
+                                                        </td>
+                                                        <td className="py-2 px-2 text-right font-mono text-[11px] text-gray-400 whitespace-nowrap">
+                                                            <div>
+                                                                {sig.ema8 !== undefined && sig.ema21 !== undefined
+                                                                    ? `8/21: ${sig.ema8.toFixed(1)}/${sig.ema21.toFixed(1)}`
+                                                                    : '—'}
+                                                            </div>
+                                                            <div>
+                                                                {sig.phaseValue !== undefined ? `PO: ${sig.phaseValue.toFixed(1)}` : ''}{' '}
+                                                                {sig.atrPosition !== undefined
+                                                                    ? `ATR: ${sig.atrPosition >= 0 ? '+' : ''}${sig.atrPosition.toFixed(2)}x`
+                                                                    : ''}
+                                                            </div>
+                                                        </td>
+                                                        <td className="py-2 px-2 text-gray-400 max-w-xs">
+                                                            {sig.rejectReasons.length > 0
+                                                                ? sig.rejectReasons.join('; ')
+                                                                : 'All 3 Saty 10m gates passed'}
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
                         </div>
                     )}
-
-                    <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
-                        <h3 className="text-sm font-medium text-gray-400 mb-3">Alpaca Live Positions ({positions.length})</h3>
-                        {positions.length === 0 ? <div className="text-center text-gray-600 py-8">No positions on Alpaca</div> : (
-                            <div className="overflow-x-auto">
-                            <table className="w-full text-xs">
-                                <thead><tr className="text-gray-500 border-b border-gray-800">
-                                    <th className="text-left py-2 px-2">Symbol</th><th className="text-right py-2 px-2">Qty</th>
-                                    <th className="text-right py-2 px-2">Avg Entry</th><th className="text-right py-2 px-2">Current</th>
-                                    <th className="text-right py-2 px-2">Market Value</th><th className="text-right py-2 px-2">Unrealized P&L</th>
-                                    <th className="text-right py-2 px-2">Today %</th>
-                                </tr></thead>
-                                <tbody>
-                                    {positions.map((p: any, i: number) => (
-                                        <tr key={i} className="border-b border-gray-800/30">
-                                            <td className="py-2 px-2 font-medium text-white">{p.symbol}</td>
-                                            <td className="py-2 px-2 text-right text-gray-300">{p.qty}</td>
-                                            <td className="py-2 px-2 text-right font-mono text-gray-300">${parseFloat(p.avg_entry_price).toFixed(2)}</td>
-                                            <td className="py-2 px-2 text-right font-mono text-white">${parseFloat(p.current_price).toFixed(2)}</td>
-                                            <td className="py-2 px-2 text-right font-mono text-gray-300">${parseFloat(p.market_value).toFixed(2)}</td>
-                                            <td className={`py-2 px-2 text-right font-mono ${parseFloat(p.unrealized_pl) >= 0 ? 'text-green-400' : 'text-red-400'}`}>${parseFloat(p.unrealized_pl).toFixed(2)} ({(parseFloat(p.unrealized_plpc) * 100).toFixed(1)}%)</td>
-                                            <td className={`py-2 px-2 text-right font-mono ${parseFloat(p.change_today) >= 0 ? 'text-green-400' : 'text-red-400'}`}>{(parseFloat(p.change_today) * 100).toFixed(1)}%</td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                            </div>
-                        )}
-                    </div>
-
-                    <div className="bg-[#111128] border border-gray-800 rounded-lg p-5">
-                        <h3 className="text-sm font-medium text-gray-400 mb-3">Recent Alpaca Orders ({orders.length})</h3>
-                        {orders.length === 0 ? <div className="text-center text-gray-600 py-8">No recent orders</div> : (
-                            <div className="overflow-x-auto max-h-96 overflow-y-auto">
-                                <table className="w-full text-xs">
-                                    <thead className="sticky top-0 bg-[#111128]"><tr className="text-gray-500 border-b border-gray-800">
-                                        <th className="text-left py-2 px-2">Symbol</th><th className="text-left py-2 px-2">Side</th>
-                                        <th className="text-right py-2 px-2">Qty</th><th className="text-right py-2 px-2">Filled</th>
-                                        <th className="text-right py-2 px-2">Fill Price</th><th className="text-left py-2 px-2">Status</th>
-                                        <th className="text-left py-2 px-2">Type</th><th className="text-left py-2 px-2">Created</th>
-                                    </tr></thead>
-                                    <tbody>
-                                        {orders.map((o: any, i: number) => (
-                                            <tr key={i} className="border-b border-gray-800/30">
-                                                <td className="py-1.5 px-2 font-medium text-white">{o.symbol}</td>
-                                                <td className="py-1.5 px-2"><span className={`px-1.5 py-0.5 rounded text-[10px] ${o.side === 'buy' ? 'bg-green-900/30 text-green-400' : 'bg-red-900/30 text-red-400'}`}>{o.side}</span></td>
-                                                <td className="py-1.5 px-2 text-right text-gray-300">{o.qty}</td>
-                                                <td className="py-1.5 px-2 text-right text-gray-300">{o.filled_qty}</td>
-                                                <td className="py-1.5 px-2 text-right font-mono text-gray-300">{o.filled_avg_price ? `$${parseFloat(o.filled_avg_price).toFixed(2)}` : '—'}</td>
-                                                <td className="py-1.5 px-2"><span className={`px-1.5 py-0.5 rounded text-[10px] ${o.status === 'filled' ? 'bg-green-900/30 text-green-400' : o.status === 'canceled' ? 'bg-gray-800 text-gray-500' : 'bg-yellow-900/30 text-yellow-400'}`}>{o.status}</span></td>
-                                                <td className="py-1.5 px-2 text-gray-500">{o.type}{o.order_class !== 'simple' ? ` (${o.order_class})` : ''}</td>
-                                                <td className="py-1.5 px-2 text-gray-500">{new Date(o.created_at).toLocaleDateString()}</td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                        )}
-                    </div>
-                </>)}
-
-                {/* TRADES */}
-                {activeTab === 'trades' && s && (
-                    <div className="space-y-4">
-                        <div className="flex items-center gap-3">
-                            <span className="text-sm text-gray-400">{s.trades.length} completed trades</span>
-                            <div className="flex gap-2">
-                                <button onClick={() => setTradeSort('date')} className={`px-3 py-1 rounded text-xs ${tradeSort === 'date' ? 'bg-green-600 text-white' : 'bg-gray-800 text-gray-400'}`}>By Date</button>
-                                <button onClick={() => setTradeSort('pnl')} className={`px-3 py-1 rounded text-xs ${tradeSort === 'pnl' ? 'bg-green-600 text-white' : 'bg-gray-800 text-gray-400'}`}>By PnL</button>
-                            </div>
-                        </div>
-                        {s.trades.length === 0 ? <div className="bg-[#111128] border border-gray-800 rounded-lg p-12 text-center text-gray-600">No trades yet. Run the system to start trading.</div> : (
-                            <div className="overflow-x-auto max-h-[500px] overflow-y-auto">
-                                <table className="w-full text-xs">
-                                    <thead className="sticky top-0 bg-[#0d0d1a]"><tr className="text-gray-500 border-b border-gray-800">
-                                        <th className="text-left py-2 px-2">Symbol</th><th className="text-left py-2 px-2">Source</th>
-                                        <th className="text-right py-2 px-2">Qty</th><th className="text-right py-2 px-2">Entry</th>
-                                        <th className="text-right py-2 px-2">Exit</th><th className="text-right py-2 px-2">Alpaca Fill</th>
-                                        <th className="text-left py-2 px-2">Reason</th><th className="text-right py-2 px-2">Days</th>
-                                        <th className="text-right py-2 px-2">PnL</th><th className="text-right py-2 px-2">Slip</th>
-                                    </tr></thead>
-                                    <tbody>
-                                        {sortedTrades.map((t: any, i: number) => (
-                                            <tr key={i} className="border-b border-gray-800/30">
-                                                <td className="py-1.5 px-2 font-medium text-white">{t.symbol}</td>
-                                                <td className="py-1.5 px-2"><span className={`px-1.5 py-0.5 rounded text-[10px] ${t.source === 'both' ? 'bg-purple-900/30 text-purple-400' : t.source === 'top_picks' ? 'bg-cyan-900/30 text-cyan-400' : 'bg-amber-900/30 text-amber-400'}`}>{t.source === 'both' ? 'Both' : t.source === 'top_picks' ? 'TP' : 'AH'}</span></td>
-                                                <td className="py-1.5 px-2 text-right text-gray-300">{t.qty}</td>
-                                                <td className="py-1.5 px-2 text-right font-mono text-gray-300">${t.entryPrice.toFixed(2)}</td>
-                                                <td className="py-1.5 px-2 text-right font-mono text-gray-300">${t.exitPrice.toFixed(2)}</td>
-                                                <td className="py-1.5 px-2 text-right font-mono text-green-400">{t.alpacaFillPrice ? `$${t.alpacaFillPrice.toFixed(2)}` : '—'}</td>
-                                                <td className="py-1.5 px-2"><span className={`px-1.5 py-0.5 rounded text-[10px] ${t.exitReason.includes('scale') ? 'bg-cyan-900/30 text-cyan-400' : t.exitReason === 'trail_stop' ? 'bg-yellow-900/30 text-yellow-400' : t.exitReason === 'stop' ? 'bg-red-900/30 text-red-400' : 'bg-gray-800 text-gray-400'}`}>{t.exitReason}</span></td>
-                                                <td className="py-1.5 px-2 text-right text-gray-400">{t.holdingDays}d</td>
-                                                <td className={`py-1.5 px-2 text-right font-mono ${t.pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>${t.pnl.toFixed(2)}</td>
-                                                <td className="py-1.5 px-2 text-right font-mono text-gray-500">${(t.slippage || 0).toFixed(3)}</td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                        )}
-                    </div>
-                )}
-
-                {/* SIGNALS */}
-                {activeTab === 'signals' && s && (
-                    <div className="space-y-4">
-                        <div className="text-sm text-gray-400">Today&#39;s signals ({s.signals.filter((sig: any) => sig.date === s.lastRunDate).length})</div>
-                        {s.signals.filter((sig: any) => sig.date === s.lastRunDate).length === 0 ?
-                            <div className="bg-[#111128] border border-gray-800 rounded-lg p-12 text-center text-gray-600">No signals today. Run the system to scan.</div> : (
-                            <div className="overflow-x-auto">
-                            <table className="w-full text-xs">
-                                <thead><tr className="text-gray-500 border-b border-gray-800">
-                                    <th className="text-left py-2 px-2">Symbol</th><th className="text-left py-2 px-2">Source</th>
-                                    <th className="text-right py-2 px-2">Tech</th><th className="text-right py-2 px-2">Conv</th>
-                                    <th className="text-left py-2 px-2">Trend</th><th className="text-right py-2 px-2">Price</th>
-                                    <th className="text-left py-2 px-2">Action</th>
-                                </tr></thead>
-                                <tbody>
-                                    {s.signals.filter((sig: any) => sig.date === s.lastRunDate).sort((a: any, b: any) => b.techScore - a.techScore).map((sig: any, i: number) => (
-                                        <tr key={i} className={`border-b border-gray-800/30 ${sig.action === 'qualify' ? 'bg-green-900/5' : ''}`}>
-                                            <td className="py-1.5 px-2 font-medium text-white">{sig.symbol}</td>
-                                            <td className="py-1.5 px-2"><span className={`px-1.5 py-0.5 rounded text-[10px] ${sig.source === 'both' ? 'bg-purple-900/30 text-purple-400' : sig.source === 'top_picks' ? 'bg-cyan-900/30 text-cyan-400' : 'bg-amber-900/30 text-amber-400'}`}>{sig.source === 'both' ? 'Both' : sig.source === 'top_picks' ? 'TP' : 'AH'}</span></td>
-                                            <td className="py-1.5 px-2 text-right text-cyan-400">{sig.techScore}</td>
-                                            <td className="py-1.5 px-2 text-right text-gray-300">{sig.convScore}</td>
-                                            <td className="py-1.5 px-2"><span className={sig.trend === 'BULLISH' ? 'text-green-400' : sig.trend === 'BEARISH' ? 'text-red-400' : 'text-gray-500'}>{sig.trend}</span></td>
-                                            <td className="py-1.5 px-2 text-right font-mono text-gray-300">${sig.price.toFixed(2)}</td>
-                                            <td className="py-1.5 px-2"><span className={`px-1.5 py-0.5 rounded text-[10px] ${sig.action === 'qualify' ? 'bg-green-900/30 text-green-400' : sig.action.includes('bearish') ? 'bg-gray-800 text-gray-500' : 'bg-yellow-900/30 text-yellow-400'}`}>{sig.action.replace('skipped_', '')}</span></td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                            </div>
-                        )}
-                    </div>
-                )}
+                </div>
             </div>
         </div>
     );

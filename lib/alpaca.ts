@@ -17,7 +17,7 @@ export interface AlpacaBar {
     v: number; // Volume
 }
 
-export async function fetchAlpacaBars(symbol: string, timeframe: '1Day' | '1Week' | '1Hour' | '15Min' = '1Day', limit: number = 100): Promise<AlpacaBar[]> {
+export async function fetchAlpacaBars(symbol: string, timeframe: '1Day' | '1Week' | '1Hour' | '15Min' | '10Min' | '5Min' = '1Day', limit: number = 100): Promise<AlpacaBar[]> {
     // Check rate-limit cooldown
     if (Date.now() < alpacaThrottledUntil) {
         console.warn(`[Alpaca] Rate limit cool-down active. Skipping ${symbol} ${timeframe}.`);
@@ -41,8 +41,9 @@ export async function fetchAlpacaBars(symbol: string, timeframe: '1Day' | '1Week
         let barsPerDay = 1;
         if (timeframe === '1Hour') barsPerDay = 7; // 9:30 - 4:00
         else if (timeframe === '15Min') barsPerDay = 26;
-        else if (timeframe === '10Min' as any) barsPerDay = 39;
-        else if (timeframe === '1Week' as any) barsPerDay = 0.2; // 1 bar per week
+        else if (timeframe === '10Min') barsPerDay = 39;
+        else if (timeframe === '5Min') barsPerDay = 78;
+        else if (timeframe === '1Week') barsPerDay = 0.2; // 1 bar per week
 
         // Calculate days back needed ~ (limit / barsPerDay) * 3.0 (Increased from 1.5 to handle IEX data gaps)
         // Example: 1000 1h bars -> 1000/7 = 142 days -> *3.0 = 426 days back.

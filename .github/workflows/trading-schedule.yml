@@ -2,9 +2,11 @@ name: Automated Trading Schedule
 
 on:
   schedule:
-    # Weekdays at 14:15 UTC (10:15 AM EDT / 9:15 AM EST): daily entry scans & signal scorecard
+    # Weekdays at 14:15 UTC (10:15 AM EDT / 9:15 AM EST): daily forward-test & signal scorecard
     - cron: '15 14 * * 1-5'
-    # Weekdays hourly during US market hours (14:30-20:30 UTC): intraday stop/scale/trail monitor
+    # Weekdays every 15m during US market hours (13:00-20:59 UTC): Saty 10m CALL/PUT entry scan & lifecycle monitor
+    - cron: '*/15 13-20 * * 1-5'
+    # Weekdays hourly during US market hours (14:30-20:30 UTC): intraday exit monitor
     - cron: '30 14-20 * * 1-5'
   workflow_dispatch:
     inputs:
@@ -16,6 +18,7 @@ on:
         options:
           - exit-monitor
           - daily-trade
+          - saty-sync
           - scorecard
           - all
 
@@ -36,7 +39,7 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Trigger Daily Forward Test & Paper Trade
+      - name: Trigger Daily Forward Test
         if: |
           steps.check_secret.outputs.configured == 'true' &&
           (github.event.schedule == '15 14 * * 1-5' ||
@@ -51,9 +54,21 @@ jobs:
             -H "Authorization: Bearer $CRON_SECRET" \
             "$APP_URL/api/cron/forward-test"
 
-          echo "Running Alpaca paper-trade scan on $APP_URL..."
+      - name: Sync Saty 10m Paper Trades
+        if: |
+          steps.check_secret.outputs.configured == 'true' &&
+          (github.event.schedule == '*/15 13-20 * * 1-5' ||
+           (github.event_name == 'workflow_dispatch' &&
+            (inputs.action == 'saty-sync' || inputs.action == 'daily-trade' || inputs.action == 'all')))
+        env:
+          APP_URL: ${{ vars.APP_URL || 'https://dptrade.vercel.app' }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          echo "Syncing Saty 10m CALL/PUT paper trades on $APP_URL..."
           curl -fsS --max-time 290 -X POST \
             -H "Authorization: Bearer $CRON_SECRET" \
+            -H "Content-Type: application/json" \
+            -d '{"action":"sync"}' \
             "$APP_URL/api/paper-trade"
 
       - name: Sync Signal Scorecard

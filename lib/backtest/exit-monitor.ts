@@ -1,20 +1,18 @@
 import { fetchLivePrice } from '../market-data';
-import { getPositions, submitMarketSell } from '../alpaca-trading';
 import { getMarketSession } from '../refresh-utils';
 import { saveToBlob, getFromBlob } from '../blob-storage';
 import { localDateString } from '../localdate';
+import { monitorOpenSatyTrades } from '../saty-paper-trader';
 import type { ForwardTestState } from './forward-test';
-import type { AlpacaPaperState } from './alpaca-paper';
 
 const FT_PATH = 'data/forward_test.json';
-const AP_PATH = 'data/alpaca_paper_test.json';
 
 interface ExitAction {
     symbol: string;
     qty: number;
     reason: string;
     price: number;
-    system: 'forward_test' | 'alpaca';
+    system: 'forward_test' | 'saty_paper';
 }
 
 interface PositionSnapshot {
@@ -28,7 +26,7 @@ interface PositionSnapshot {
     scaleLevel: number;
     nextTarget: string;
     daysHeld: number;
-    system: 'forward_test' | 'alpaca';
+    system: 'forward_test' | 'saty_paper';
 }
 
 export async function runExitMonitor(
@@ -183,160 +181,47 @@ export async function runExitMonitor(
         }
     }
 
-    // ── Alpaca Paper Exits ──
-    const ap = await getFromBlob<AlpacaPaperState>(AP_PATH, null as any);
-    if (ap && ap.positions.length > 0) {
-        let apChanged = false;
-        const alpacaQtyMap = new Map<string, number>();
-
-        if (shouldTrade) {
-            const liveAlpacaPositions = await getPositions();
-            for (const p of liveAlpacaPositions) {
-                const qtyNum = Math.floor(parseFloat(p.qty));
-                if (Number.isFinite(qtyNum) && qtyNum > 0) {
-                    alpacaQtyMap.set(p.symbol, qtyNum);
-                }
-            }
+    // ── Saty 10m Paper Trades (Top Picks & Alpha Hunter CALL/PUT Lifecycle) ──
+    try {
+        const satyMon = await monitorOpenSatyTrades({ execute: shouldTrade });
+        for (const act of satyMon.actions) {
+            actions.push({
+                symbol: `${act.symbol} ${act.direction}`,
+                qty: 1,
+                reason: act.reason,
+                price: act.underlyingPrice,
+                system: 'saty_paper',
+            });
+            logs.push(
+                `SATY EXIT ${act.symbol} ${act.direction}: ${act.reason} @ $${act.underlyingPrice.toFixed(2)}${act.optionPnlPct !== null ? ` | Opt PnL: ${act.optionPnlPct >= 0 ? '+' : ''}${act.optionPnlPct.toFixed(1)}%` : ''}`
+            );
         }
 
-        for (const pos of [...ap.positions]) {
-            try {
-                const liveData = await fetchLivePrice(pos.symbol);
-                const price = (liveData as any)?.price;
-                if (!price) continue;
-
-                const atr = pos.atr || (pos.entryPrice * 0.02);
-
-                if (shouldTrade) {
-                    if (price > pos.highWaterMark) {
-                        pos.highWaterMark = price;
-                        apChanged = true;
-                    }
-
-                    if (pos.scaleLevel >= 2) {
-                        const trail = pos.highWaterMark - (atr * 1.5);
-                        if (trail > pos.stopLoss) {
-                            pos.stopLoss = trail;
-                            apChanged = true;
-                        }
-                    }
-                }
-
-                // Capture Alpaca position snapshot
-                const apPnl = (price - pos.entryPrice) * pos.qty;
-                const apPnlPct = pos.entryPrice > 0 ? ((price - pos.entryPrice) / pos.entryPrice) * 100 : 0;
-                const apDaysHeld = Math.round((Date.now() - new Date(pos.entryDate).getTime()) / (1000 * 3600 * 24));
-                const apScale1 = pos.entryPrice + atr;
-                const apScale2 = pos.entryPrice + (atr * 2);
-                const apNextTarget = pos.scaleLevel === 0 ? `Scale1 $${apScale1.toFixed(2)}` :
-                    pos.scaleLevel === 1 ? `Scale2 $${apScale2.toFixed(2)}` : `Trail $${pos.stopLoss.toFixed(2)}`;
-
-                positionSnapshots.push({
-                    symbol: pos.symbol, qty: pos.qty, entryPrice: pos.entryPrice,
-                    currentPrice: price, pnl: apPnl, pnlPercent: apPnlPct,
-                    stopLoss: pos.stopLoss, scaleLevel: pos.scaleLevel,
-                    nextTarget: apNextTarget, daysHeld: apDaysHeld, system: 'alpaca',
-                });
-
-                if (!shouldTrade) continue;
-
-                let exitReason: string | null = null;
-                let sellQty = pos.qty;
-                let exitPrice = price;
-                let isPartial = false;
-                let newStop = pos.stopLoss;
-
-                if (price <= pos.stopLoss) {
-                    exitReason = pos.scaleLevel >= 2 ? 'trail_stop' : 'stop';
-                    exitPrice = pos.stopLoss;
-                } else if (pos.scaleLevel === 0 && price >= pos.entryPrice + atr) {
-                    const candidateQty = Math.max(1, Math.floor(pos.originalQty * 0.30));
-                    if (candidateQty < pos.qty) {
-                        sellQty = candidateQty;
-                        exitReason = 'scale_1'; isPartial = true;
-                        exitPrice = pos.entryPrice + atr;
-                        newStop = Math.max(pos.stopLoss, pos.entryPrice);
-                    } else {
-                        pos.stopLoss = Math.max(pos.stopLoss, pos.entryPrice);
-                        pos.scaleLevel = 1;
-                        apChanged = true;
-                        logs.push(`AP SCALE1 ${pos.symbol}: stop -> breakeven (small position, holding full qty)`);
-                    }
-                } else if (pos.scaleLevel === 1 && price >= pos.entryPrice + (atr * 2)) {
-                    const candidateQty = Math.max(1, Math.floor(pos.originalQty * 0.30));
-                    if (candidateQty < pos.qty) {
-                        sellQty = candidateQty;
-                        exitReason = 'scale_2'; isPartial = true;
-                        exitPrice = pos.entryPrice + (atr * 2);
-                        newStop = Math.max(pos.stopLoss, pos.entryPrice + atr);
-                    } else {
-                        pos.stopLoss = Math.max(pos.stopLoss, pos.entryPrice + atr);
-                        pos.scaleLevel = 2;
-                        apChanged = true;
-                        logs.push(`AP SCALE2 ${pos.symbol}: stop -> $${(pos.entryPrice + atr).toFixed(2)} + trailing active (small position)`);
-                    }
-                }
-
-                if (exitReason) {
-                    const brokerQty = alpacaQtyMap.get(pos.symbol) || 0;
-                    if (brokerQty <= 0) {
-                        console.warn(`[ExitMonitor] Skipping sell for ${pos.symbol}: no open Alpaca position`);
-                        logs.push(`AP SKIP ${pos.symbol}: no open Alpaca position found`);
-                        continue;
-                    }
-                    sellQty = Math.min(sellQty, brokerQty);
-                    if (sellQty <= 0) continue;
-                    if (sellQty >= pos.qty) isPartial = false;
-
-                    const clientOrderId = `em-${pos.symbol}-${exitReason}-${now}-s${pos.scaleLevel}`.slice(0, 48);
-                    const order = await submitMarketSell(pos.symbol, sellQty, clientOrderId);
-                    if (!order) {
-                        logs.push(`AP SELL FAILED ${pos.symbol}: Alpaca rejected/failed sell of ${sellQty}`);
-                        continue;
-                    }
-
-                    const fillPrice = order.filled_avg_price ? parseFloat(order.filled_avg_price) : exitPrice;
-                    alpacaQtyMap.set(pos.symbol, brokerQty - sellQty);
-
-                    const pnl = (fillPrice - pos.entryPrice) * sellQty;
-                    ap.trades.push({
-                        symbol: pos.symbol, qty: sellQty, entryPrice: pos.entryPrice,
-                        entryDate: pos.entryDate, exitPrice: fillPrice, exitDate: now,
-                        exitReason, pnl,
-                        pnlPercent: pos.entryPrice > 0 ? ((fillPrice - pos.entryPrice) / pos.entryPrice) * 100 : 0,
-                        holdingDays: Math.round((Date.now() - new Date(pos.entryDate).getTime()) / (1000 * 3600 * 24)),
-                        entryScore: pos.entryScore, sector: pos.sector, source: pos.source,
-                        alpacaFillPrice: fillPrice, slippage: Math.abs(fillPrice - exitPrice),
-                    });
-
-                    ap.account.cash += sellQty * fillPrice;
-
-                    if (isPartial) {
-                        pos.qty -= sellQty;
-                        pos.stopLoss = newStop;
-                        pos.scaleLevel += 1;
-                    } else {
-                        ap.positions = ap.positions.filter(p => p !== pos);
-                    }
-                    apChanged = true;
-                    actions.push({ symbol: pos.symbol, qty: sellQty, reason: exitReason, price: fillPrice, system: 'alpaca' });
-                    logs.push(`AP ${exitReason.toUpperCase()} ${pos.symbol}: ${sellQty} @ $${fillPrice.toFixed(2)} | PnL: $${pnl.toFixed(2)}`);
-                }
-            } catch (e) {
-                console.error(`[ExitMonitor] AP check failed for ${pos.symbol}:`, e);
-            }
+        for (const t of satyMon.state.openTrades) {
+            const daysHeld = Math.max(0, Math.round((Date.now() - new Date(t.entryTime).getTime()) / (1000 * 3600 * 24)));
+            const pnl = t.optionPnlPct !== null ? t.optionPnlPct : t.underlyingPnlPct;
+            positionSnapshots.push({
+                symbol: `${t.symbol} ${t.direction}`,
+                qty: 1,
+                entryPrice: t.entryUnderlyingPrice,
+                currentPrice: t.currentUnderlyingPrice,
+                pnl,
+                pnlPercent: pnl,
+                stopLoss: t.stopLoss,
+                scaleLevel: t.reachedMidTarget ? 1 : 0,
+                nextTarget: t.reachedMidTarget ? `Full $${t.fullTarget.toFixed(2)}` : `Mid $${t.midTarget.toFixed(2)}`,
+                daysHeld,
+                system: 'saty_paper',
+            });
         }
-
-        if (apChanged) {
-            ap.positions = ap.positions.filter(p => p.qty > 0);
-            await saveToBlob(AP_PATH, ap);
-        }
+    } catch (e) {
+        console.error('[ExitMonitor] Saty paper monitor failed:', e);
     }
 
     const totalPnl = positionSnapshots.reduce((s, p) => s + p.pnl, 0);
 
     const posLines = positionSnapshots.map(p =>
-        `  ${p.system === 'forward_test' ? 'FT' : 'AP'} ${p.symbol.padEnd(5)} ${p.qty}x @ $${p.entryPrice.toFixed(2)} -> $${p.currentPrice.toFixed(2)} | ${p.pnl >= 0 ? '+' : ''}$${p.pnl.toFixed(2)} (${p.pnlPercent >= 0 ? '+' : ''}${p.pnlPercent.toFixed(1)}%) | Stop:$${p.stopLoss.toFixed(2)} | Next:${p.nextTarget} | ${p.daysHeld}d`
+        `  ${p.system === 'forward_test' ? 'FT' : 'SATY'} ${p.symbol.padEnd(10)} ${p.qty}x @ $${p.entryPrice.toFixed(2)} -> $${p.currentPrice.toFixed(2)} | ${p.pnl >= 0 ? '+' : ''}${p.system === 'forward_test' ? `$${p.pnl.toFixed(2)}` : `${p.pnlPercent.toFixed(1)}%`} (${p.pnlPercent >= 0 ? '+' : ''}${p.pnlPercent.toFixed(1)}%) | Stop:$${p.stopLoss.toFixed(2)} | Next:${p.nextTarget} | ${p.daysHeld}d`
     );
 
     const modeLabel = shouldTrade ? session : `${session} - prices only`;

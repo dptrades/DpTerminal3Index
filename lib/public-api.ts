@@ -452,6 +452,68 @@ export class PublicClient {
     }
 
     /**
+     * Get live option contract quote via OSI symbol or option-chain fallback.
+     */
+    async getOptionQuote(params: {
+        osiSymbol?: string;
+        underlying: string;
+        expiry?: string;
+        strike?: number;
+        type: 'CALL' | 'PUT';
+    }): Promise<{ price: number | null; bid: number; ask: number; last: number; source: 'public_quote' | 'public_chain' | 'unavailable' }> {
+        const computeMark = (bid: number, ask: number, last: number): number | null => {
+            if (bid > 0 && ask > 0) return Number(((bid + ask) / 2).toFixed(4));
+            if (last > 0) return last;
+            if (ask > 0) return ask;
+            if (bid > 0) return bid;
+            return null;
+        };
+
+        if (!this.isConfigured()) {
+            return { price: null, bid: 0, ask: 0, last: 0, source: 'unavailable' };
+        }
+
+        const { osiSymbol, underlying, expiry, strike, type } = params;
+
+        if (osiSymbol) {
+            try {
+                const data = await this.request(`/quotes`, 'POST', {
+                    instruments: [{ symbol: osiSymbol, type: 'OPTION' }]
+                });
+                const q = data?.quotes?.[0];
+                if (q) {
+                    const bid = parseFloat(q.bid || '0') || 0;
+                    const ask = parseFloat(q.ask || '0') || 0;
+                    const last = parseFloat(q.last || '0') || 0;
+                    const mark = computeMark(bid, ask, last);
+                    if (mark !== null && mark > 0) {
+                        return { price: mark, bid, ask, last, source: 'public_quote' };
+                    }
+                }
+            } catch (e) {
+                console.warn(`[PublicAPI] Option quote lookup failed for ${osiSymbol}:`, e instanceof Error ? e.message : e);
+            }
+        }
+
+        if (underlying && expiry && typeof strike === 'number' && strike > 0) {
+            try {
+                const chain = await this.getOptionChain(underlying, expiry);
+                const opt = chain?.options?.[expiry]?.[strike]?.[type === 'CALL' ? 'call' : 'put'];
+                if (opt) {
+                    const mark = computeMark(opt.bid || 0, opt.ask || 0, opt.last || 0);
+                    if (mark !== null && mark > 0) {
+                        return { price: mark, bid: opt.bid || 0, ask: opt.ask || 0, last: opt.last || 0, source: 'public_chain' };
+                    }
+                }
+            } catch (e) {
+                console.warn(`[PublicAPI] Option chain quote fallback failed for ${underlying} ${expiry} ${strike}:`, e instanceof Error ? e.message : e);
+            }
+        }
+
+        return { price: null, bid: 0, ask: 0, last: 0, source: 'unavailable' };
+    }
+
+    /**
      * Get Greeks for a specific option symbol
      */
     async getGreeks(optionSymbol: string): Promise<PublicOptionData['greeks'] | undefined> {
