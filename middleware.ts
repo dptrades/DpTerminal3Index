@@ -108,7 +108,13 @@ export async function middleware(request: NextRequest) {
 
     // Beta features ringfencing (authenticated users)
     const enableBetaFeatures = process.env.NEXT_PUBLIC_ENABLE_BETA_FEATURES === 'true';
-    if (!enableBetaFeatures && (pathname.startsWith('/performance') || pathname.startsWith('/daydream'))) {
+    if (
+        !enableBetaFeatures &&
+        (pathname.startsWith('/performance') ||
+            pathname.startsWith('/daydream') ||
+            pathname.startsWith('/backtest') ||
+            pathname.startsWith('/forward-test'))
+    ) {
         return NextResponse.redirect(new URL('/', request.url));
     }
 

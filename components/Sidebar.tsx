@@ -198,24 +198,6 @@ export default function Sidebar({
                     <span className="truncate">📊 Sectors</span>
                 </Link>
                 <Link
-                    href="/backtest"
-                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-bold transition-all w-full group ${activePage === 'backtest'
-                        ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                        : 'text-gray-400 hover:text-amber-400 hover:bg-amber-500/10 border border-transparent'
-                        }`}
-                >
-                    <span className="truncate">🧪 Backtest</span>
-                </Link>
-                <Link
-                    href="/forward-test"
-                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-bold transition-all w-full group ${activePage === 'forward-test'
-                        ? 'bg-orange-500/20 text-orange-400 border border-orange-500/30'
-                        : 'text-gray-400 hover:text-orange-400 hover:bg-orange-500/10 border border-transparent'
-                        }`}
-                >
-                    <span className="truncate">⚡ Forward Test</span>
-                </Link>
-                <Link
                     href="/paper-trade"
                     className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-bold transition-all w-full group ${activePage === 'paper-trade'
                         ? 'bg-green-500/20 text-green-400 border border-green-500/30'
