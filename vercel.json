@@ -48,6 +48,9 @@
     },
     "app/api/exit-monitor/route.ts": {
       "maxDuration": 120
+    },
+    "app/api/terminal/route.ts": {
+      "maxDuration": 60
     }
   }
 }

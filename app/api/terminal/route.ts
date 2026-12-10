@@ -3,6 +3,7 @@ import YahooFinance from 'yahoo-finance2';
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { calculateIndicators } from '@/lib/indicators';
 import { fetchAlpacaBars, fetchAlpacaPrice } from '@/lib/alpaca';
+import { publicClient } from '@/lib/public-api';
 import { finnhubClient } from '@/lib/finnhub';
 import { getPutCallRatio } from '@/lib/options';
 import { encodeSymbol } from '@/lib/validation';
@@ -12,7 +13,7 @@ import fs from 'fs';
 import path from 'path';
 
 const ALLOWED_BENCHMARKS = new Set(['SPY', 'QQQ', 'IWM', 'DIA']);
-const ALLOWED_MODES = new Set(['POSITIONAL', 'SWING', 'INTRADAY']);
+const ALLOWED_MODES = new Set(['POSITIONAL', 'TACTICAL', 'SWING', 'INTRADAY']);
 
 const yahooFinance = new YahooFinance();
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
@@ -102,8 +103,14 @@ async function getTechnicalSnapshot(symbol: string) {
     const dailyBars = alpacaDaily.map(alpacaToBar).filter(b => b.close);
     const weeklyBars = alpacaWeekly.map(alpacaToBar).filter(b => b.close);
 
-    if (dailyBars.length < 30) {
-      console.warn(`[Terminal] Not enough Alpaca bars for ${symbol}, trying Yahoo fallback`);
+    const latestDailyBar = dailyBars[dailyBars.length - 1];
+    const isStaleDaily =
+      !latestDailyBar || Date.now() - latestDailyBar.time > 5 * 24 * 60 * 60 * 1000;
+
+    if (dailyBars.length < 30 || isStaleDaily) {
+      console.warn(
+        `[Terminal] Alpaca bars ${dailyBars.length < 30 ? 'insufficient' : 'stale'} for ${symbol}, falling back to Yahoo`
+      );
       return getTechnicalSnapshotYahoo(symbol);
     }
 
@@ -392,7 +399,7 @@ export async function GET(request: NextRequest) {
     const sectorSymbols = ['XLE', 'XLI', 'XLU', 'XLK', 'XLF', 'XLV', 'XLY', 'XLP', 'XLRE', 'XLC', 'XLB'];
     const ETF_QUOTES = ['SPY', 'QQQ', 'IWM', 'VIXY', ...sectorSymbols];
 
-    let techSnapshot, sectorData, etfQuotes, dxyData, yahooVix, yahooDxy, yahooIrx, yahooFvx, yahooTnx, yahooTyx, yahooMain, breadthInternals, putCall: number | null = null;
+    let techSnapshot, sectorData, etfQuotes, dxyData, yahooVix, yahooDxy, yahooIrx, yahooFvx, yahooTnx, yahooTyx, yahooMain, yahooEtfQuotes, publicEtfQuotes, breadthInternals, putCall: number | null = null;
 
     if (useSharedMarket) {
       console.log(`[Terminal] Using shared global market data for ${benchmark}`);
@@ -413,12 +420,16 @@ export async function GET(request: NextRequest) {
       yahooTnx = globalCache.raw?.yahooTnx || null;
       yahooTyx = globalCache.raw?.yahooTyx || null;
       yahooMain = globalCache.raw?.yahooMain || [];
+      yahooEtfQuotes = globalCache.raw?.yahooEtfQuotes || [];
+      publicEtfQuotes = globalCache.raw?.publicEtfQuotes || [];
       breadthInternals = globalCache.raw?.breadthInternals || null;
     } else {
       console.log(`[Terminal] Shared market cache stale/missing — fetching full market state`);
-      [techSnapshot, sectorData, etfQuotes, dxyData, yahooVix, yahooDxy, yahooIrx, yahooFvx, yahooTnx, yahooTyx, yahooMain, breadthInternals, putCall] = await Promise.all([
+      [techSnapshot, sectorData, yahooEtfQuotes, publicEtfQuotes, etfQuotes, dxyData, yahooVix, yahooDxy, yahooIrx, yahooFvx, yahooTnx, yahooTyx, breadthInternals, putCall] = await Promise.all([
         getTechnicalSnapshot(benchmark),
         Promise.all(sectorSymbols.map(s => getSectorTrending(s))),
+        yahooFinance.quote(ETF_QUOTES).catch(() => []),
+        publicClient.getQuotes(ETF_QUOTES, forceRefresh).catch(() => []),
         Promise.all(ETF_QUOTES.map(s => fetchAlpacaQuote(s))),
         fetchAlpacaQuote('UUP').catch(() => null),
         yahooFinance.quote('^VIX').catch(() => null),
@@ -427,10 +438,10 @@ export async function GET(request: NextRequest) {
         yahooFinance.quote('^FVX').catch(() => null),
         yahooFinance.quote('^TNX').catch(() => null),
         yahooFinance.quote('^TYX').catch(() => null),
-        yahooFinance.quote(['SPY', 'QQQ', 'IWM']).catch(() => []),
         getBreadthInternals(),
         getPutCallRatio(benchmark).then(d => d?.volumeRatio ?? null).catch(() => null)
       ]);
+      yahooMain = [];
     }
 
     // --- PCR Fallback to Yahoo if Schwab/Public failed ---
@@ -442,16 +453,47 @@ export async function GET(request: NextRequest) {
     }
 
     const dataMap: Record<string, { price: number; changePercent: number; changeAmount: number }> = {};
-    const fetchResults = etfQuotes as ({ price: number; changePercent: number; changeAmount: number } | null)[];
-    ETF_QUOTES.forEach((sym, i) => { if (fetchResults[i]) dataMap[sym] = fetchResults[i]!; });
 
-    // Yahoo fallbacks for core indices in top bar
-    (yahooMain as any[]).forEach(q => {
-      if (!dataMap[q.symbol] && q.regularMarketPrice) {
-        dataMap[q.symbol] = { 
-          price: q.regularMarketPrice, 
+    // 1. Consolidated Yahoo quotes as primary baseline across all ETFs & indices
+    const normalizedYahooEtfs = Array.isArray(yahooEtfQuotes)
+      ? yahooEtfQuotes
+      : yahooEtfQuotes
+        ? [yahooEtfQuotes]
+        : [];
+    normalizedYahooEtfs.forEach((q: any) => {
+      if (q?.symbol && typeof q.regularMarketPrice === 'number' && q.regularMarketPrice > 0) {
+        dataMap[q.symbol] = {
+          price: q.regularMarketPrice,
           changePercent: q.regularMarketChangePercent || 0,
-          changeAmount: q.regularMarketChange || 0
+          changeAmount: q.regularMarketChange || 0,
+        };
+      }
+    });
+
+    // 2. Overlay live Public.com quotes during active sessions when valid
+    (Array.isArray(publicEtfQuotes) ? publicEtfQuotes : []).forEach((pq: any) => {
+      if (pq?.symbol && typeof pq.price === 'number' && pq.price > 0) {
+        const existing = dataMap[pq.symbol];
+        dataMap[pq.symbol] = {
+          price: pq.price,
+          changePercent: pq.changePercent !== 0 ? pq.changePercent : (existing?.changePercent ?? 0),
+          changeAmount: pq.change !== 0 ? pq.change : (existing?.changeAmount ?? 0),
+        };
+      }
+    });
+
+    // 3. Alpaca IEX & legacy yahooMain only as fallbacks when missing
+    const fetchResults = etfQuotes as ({ price: number; changePercent: number; changeAmount: number } | null)[];
+    ETF_QUOTES.forEach((sym, i) => {
+      if (!dataMap[sym] && fetchResults[i]?.price) dataMap[sym] = fetchResults[i]!;
+    });
+
+    (Array.isArray(yahooMain) ? yahooMain : []).forEach((q: any) => {
+      if (!dataMap[q.symbol] && q.regularMarketPrice) {
+        dataMap[q.symbol] = {
+          price: q.regularMarketPrice,
+          changePercent: q.regularMarketChangePercent || 0,
+          changeAmount: q.regularMarketChange || 0,
         };
       }
     });
@@ -498,7 +540,7 @@ export async function GET(request: NextRequest) {
     }
 
     const { daily, weekly, relVolume, bbWidth, macdBullish, divergence, multiDivergence } = techSnapshot;
-    const price = daily.close;
+    const price = dataMap[benchmark]?.price || daily.close;
     const rsi = daily.rsi14 || 50;
 
     levels.forEach(lvl => {
@@ -780,10 +822,10 @@ Return ONLY valid JSON with this exact structure:
       })).sort((a: any, b: any) => b.change - a.change),
       ai: aiData,
       topBar: [
-        { symbol: 'SPY', price: dataMap['SPY']?.price, change: dataMap['SPY']?.changePercent, changeAmount: dataMap['SPY']?.changeAmount },
-        { symbol: 'QQQ', price: dataMap['QQQ']?.price, change: dataMap['QQQ']?.changePercent, changeAmount: dataMap['QQQ']?.changeAmount },
-        { symbol: 'IWM', price: dataMap['IWM']?.price, change: dataMap['IWM']?.changePercent, changeAmount: dataMap['IWM']?.changeAmount },
-        { symbol: 'VIX', price: vix, change: vixChange, changeAmount: vixChangeAmount },
+        { symbol: 'SPY', price: dataMap['SPY']?.price, change: dataMap['SPY']?.changePercent, changePercent: dataMap['SPY']?.changePercent, changeAmount: dataMap['SPY']?.changeAmount },
+        { symbol: 'QQQ', price: dataMap['QQQ']?.price, change: dataMap['QQQ']?.changePercent, changePercent: dataMap['QQQ']?.changePercent, changeAmount: dataMap['QQQ']?.changeAmount },
+        { symbol: 'IWM', price: dataMap['IWM']?.price, change: dataMap['IWM']?.changePercent, changePercent: dataMap['IWM']?.changePercent, changeAmount: dataMap['IWM']?.changeAmount },
+        { symbol: 'VIX', price: vix, change: vixChange, changePercent: vixChange, changeAmount: vixChangeAmount },
       ]
     };
 
@@ -809,14 +851,17 @@ Return ONLY valid JSON with this exact structure:
           yahooTnx,
           yahooTyx,
           yahooMain,
+          yahooEtfQuotes,
+          publicEtfQuotes,
           breadthInternals
         }
       });
     }
 
-    // 2. Save the benchmark-specific result
+    // 2. Save the benchmark-specific result whenever market is open or existing cache is stale/missing
     const existingCache = await getTerminalCache(cacheKey);
-    if (marketStatus.isOpen || !existingCache) {
+    const existingTs = existingCache?.cachedAt ? new Date(existingCache.cachedAt).getTime() : 0;
+    if (marketStatus.isOpen || !existingCache || isCacheStaleOffHours(existingTs) || forceRefresh) {
       await saveTerminalCache(cacheKey, finalResponse);
     }
 

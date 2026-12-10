@@ -55,10 +55,10 @@ export async function fetchAlpacaBars(symbol: string, timeframe: '1Day' | '1Week
 
         // Feed: 'sip' requires paid subscription, 'iex' is free tier.
         const feed = process.env.ALPACA_DATA_FEED === 'sip' ? 'sip' : 'iex';
-        const apiLimit = Math.min(10000, limit * 3);
+        const apiLimit = Math.min(10000, Math.max(1, limit));
 
         const encodedSymbol = encodeSymbol(symbol);
-        const url = `${DATA_URL}/stocks/${encodedSymbol}/bars?timeframe=${timeframe}&limit=${apiLimit}&start=${startIso}&adjustment=split&feed=${feed}`;
+        const url = `${DATA_URL}/stocks/${encodedSymbol}/bars?timeframe=${timeframe}&limit=${apiLimit}&start=${startIso}&sort=desc&adjustment=split&feed=${feed}`;
 
         console.log(`[Alpaca] Fetching ${url}`);
 
@@ -82,10 +82,10 @@ export async function fetchAlpacaBars(symbol: string, timeframe: '1Day' | '1Week
         }
 
         const data = await response.json();
-        const allBars = data.bars || [];
+        const allBars = Array.isArray(data.bars) ? data.bars : [];
 
-        // 3. Return only the requested number of LATEST bars
-        return allBars.slice(-limit);
+        // sort=desc returns newest bars first; reverse so callers receive chronological ascending bars
+        return [...allBars].reverse();
     } catch (e) {
         console.error("Failed to fetch Alpaca bars:", e);
         return [];

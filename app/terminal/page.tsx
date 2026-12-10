@@ -209,10 +209,10 @@ export default function TerminalPage() {
                     ${item.price?.toFixed(2)}
                     {marketStatus !== "OPEN" && <span className="text-[8px] opacity-60 ml-1 font-normal tracking-tighter text-white/50">CLOSE</span>}
                   </span>
-                  <div className={`flex items-center gap-1 text-[10px] font-bold ${item.change >= 0 ? "text-[#00FF94]" : "text-[#FF2E2E]"}`}>
-                    <span>{item.changeAmount >= 0 ? "+" : ""}{item.changeAmount?.toFixed(2)}</span>
+                  <div className={`flex items-center gap-1 text-[10px] font-bold ${(item.changePercent ?? item.change ?? 0) >= 0 ? "text-[#00FF94]" : "text-[#FF2E2E]"}`}>
+                    <span>{(item.changeAmount ?? 0) >= 0 ? "+" : ""}{item.changeAmount?.toFixed(2)}</span>
                     <span className="opacity-40 text-white/20">|</span>
-                    <span>{item.changePercent >= 0 ? "+" : ""}{item.changePercent?.toFixed(2)}%</span>
+                    <span>{(item.changePercent ?? item.change ?? 0) >= 0 ? "+" : ""}{(item.changePercent ?? item.change)?.toFixed(2)}%</span>
                   </div>
                 </div>
               ))}
